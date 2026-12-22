@@ -381,8 +381,9 @@ class ThrottleTests(TestCase):
                 "/api/auth/login/",
                 {"email": "nobody@example.test", "password": "wrong-password"},
                 format="json",
+                HTTP_X_FORWARDED_FOR=f"198.51.100.{i}",
             ).status_code
-            for _ in range(11)
+            for i in range(11)
         ]
         self.assertEqual(statuses[:10], [401] * 10)
         self.assertEqual(statuses[10], 429)
@@ -390,9 +391,21 @@ class ThrottleTests(TestCase):
     def test_hold_rate_limit_enforced(self):
         client = APIClient()
         client.force_authenticate(self.user)
-        statuses = [client.get("/api/holds/").status_code for _ in range(31)]
-        self.assertEqual(statuses[:30], [200] * 30)
-        self.assertEqual(statuses[30], 429)
+        # GET uses separate holds_read bucket (60/minute) and does not exhaust write bucket (30/minute).
+        read_statuses = [client.get("/api/holds/").status_code for _ in range(35)]
+        self.assertEqual(read_statuses, [200] * 35)
+
+        write_statuses = [
+            client.post("/api/holds/", {"event_id": 9999, "seat_ids": [1]}, format="json").status_code
+            for _ in range(31)
+        ]
+        self.assertEqual(write_statuses[:30], [400] * 30)
+        self.assertEqual(write_statuses[30], 429)
+        # confirm shares the holds write bucket and is throttled too.
+        self.assertEqual(
+            client.post("/api/holds/9999/confirm/", {"hold_token": "tok"}, format="json").status_code,
+            429,
+        )
 
 
 class AuthValidationTests(TestCase):

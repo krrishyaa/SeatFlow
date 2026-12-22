@@ -9,6 +9,7 @@ from rest_framework.decorators import api_view, permission_classes, throttle_cla
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.views import APIView
 
 from .auth import CookieSessionAuthentication
 from .models import Booking, Event, EventSeat, Hold, SeatClaim
@@ -30,6 +31,10 @@ class HoldRateThrottle(SimpleRateThrottle):
     def get_cache_key(self, request, view):
         ident = request.user.pk if request.user and request.user.is_authenticated else self.get_ident(request)
         return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
+class HoldReadRateThrottle(HoldRateThrottle):
+    scope = "holds_read"
 
 
 def _json_dict(request):
@@ -213,11 +218,13 @@ def service_response(fn):
         return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
 
 
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
-@throttle_classes([HoldRateThrottle])
-def hold(request):
-    if request.method == "GET":
+class HoldView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_throttles(self):
+        return [HoldReadRateThrottle() if self.request.method == "GET" else HoldRateThrottle()]
+
+    def get(self, request):
         holds = (
             Hold.objects.filter(user=request.user, status=Hold.Status.ACTIVE, expires_at__gt=timezone.now())
             .select_related("event__venue")
@@ -235,22 +242,24 @@ def hold(request):
             for item in holds
         ])
 
-    def run():
-        data = _json_dict(request)
-        if data is None:
-            return Response({"detail": "Request body must be a JSON object."}, status=400)
-        result = create_hold(
-            user=request.user,
-            event_id=data.get("event_id"),
-            seat_ids=data.get("seat_ids", []),
-        )
-        return Response(result, status=201)
+    def post(self, request):
+        def run():
+            data = _json_dict(request)
+            if data is None:
+                return Response({"detail": "Request body must be a JSON object."}, status=400)
+            result = create_hold(
+                user=request.user,
+                event_id=data.get("event_id"),
+                seat_ids=data.get("seat_ids", []),
+            )
+            return Response(result, status=201)
 
-    return service_response(run)
+        return service_response(run)
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def confirm(request, hold_id):
     def run():
         data = _json_dict(request)
@@ -280,6 +289,7 @@ def confirm(request, hold_id):
 
 @api_view(["DELETE"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def release(request, hold_id):
     def run():
         released = release_hold(user=request.user, hold_id=hold_id)
@@ -317,6 +327,7 @@ def my_bookings(request):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def cancel_user_booking(request, booking_id):
     def run():
         booking, _ = cancel_booking(user=request.user, booking_id=booking_id)

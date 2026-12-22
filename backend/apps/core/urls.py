@@ -11,7 +11,7 @@ urlpatterns = [
     path("events/", views.events),
     path("events/<int:event_id>/", views.event_detail),
     path("events/<int:event_id>/seats/", views.seat_map),
-    path("holds/", views.hold),
+    path("holds/", views.HoldView.as_view()),
     path("holds/<int:hold_id>/confirm/", views.confirm),
     path("holds/<int:hold_id>/", views.release),
     path("bookings/", views.my_bookings),
