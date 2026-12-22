@@ -668,3 +668,14 @@ class ProductionSettingsTests(TestCase):
         with override_settings(DEBUG=True):
             call_command("seed_demo", verbosity=0)
         self.assertTrue(User.objects.filter(username="demo@seatflow.local").exists())
+
+    def test_ci_workflow_pins_actions_and_enforces_deploy_check(self):
+        import re
+
+        ci_path = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "ci.yml"
+        text = ci_path.read_text(encoding="utf-8")
+        uses = re.findall(r"uses:\s+([^\s]+)", text)
+        self.assertTrue(uses)
+        for ref in uses:
+            self.assertRegex(ref, r"@[0-9a-f]{40}$", msg=f"Unpinned action ref: {ref}")
+        self.assertIn("check --deploy --fail-level WARNING", text)
