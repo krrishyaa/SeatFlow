@@ -203,3 +203,39 @@ class ReservationServiceTests(TestCase):
         with self.assertRaises(ReservationError) as ctx:
             release_hold(user=self.user, hold_id=hold_data["hold_id"])
         self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_cancel_confirmed_booking_frees_seats_for_rebooking(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        booking, _ = confirm_booking(
+            user=self.user, hold_id=hold_data["hold_id"], token=hold_data["hold_token"]
+        )
+
+        # Another user cannot cancel someone else's booking.
+        other_client = APIClient()
+        other_client.force_authenticate(self.other)
+        self.assertEqual(other_client.post(f"/api/bookings/{booking.pk}/cancel/").status_code, 404)
+
+        # Owner cancels booking -> seats freed, hold & booking marked cancelled.
+        client = APIClient()
+        client.force_authenticate(self.user)
+        resp = client.post(f"/api/bookings/{booking.pk}/cancel/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "CANCELLED")
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, Booking.Status.CANCELLED)
+        self.assertEqual(Hold.objects.get(pk=hold_data["hold_id"]).status, Hold.Status.CANCELLED)
+        self.assertEqual(SeatClaim.objects.filter(released_at__isnull=True).count(), 0)
+
+        # Idempotent retry.
+        retry = client.post(f"/api/bookings/{booking.pk}/cancel/")
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.json()["status"], "CANCELLED")
+
+        # Another user can now hold and book the exact same seat.
+        new_hold = create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        new_booking, created = confirm_booking(
+            user=self.other, hold_id=new_hold["hold_id"], token=new_hold["hold_token"]
+        )
+        self.assertTrue(created)
+        self.assertEqual(new_booking.status, Booking.Status.CONFIRMED)
+        self.assertEqual(new_booking.booking_seats.count(), 1)

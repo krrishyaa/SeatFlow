@@ -227,4 +227,42 @@ describe('SeatFlow', () => {
     expect(await screen.findByRole('heading', { name: /My bookings/i })).toBeInTheDocument()
     expect(await screen.findByText('ABCDE12345')).toBeInTheDocument()
   })
+
+  it('cancels a confirmed booking from My bookings', async () => {
+    const bookingResponse = {
+      id: 'bk-cancel-1',
+      reference: 'ZXCVB98765',
+      status: 'CONFIRMED',
+      created_at: '2026-12-22T12:00:00Z',
+      seats: ['A1'],
+      event,
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) {
+          return json({ id: 1, email: 'demo@seatflow.local', name: 'Demo Guest' })
+        }
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/bookings/')) return json([bookingResponse])
+        if (url.pathname.endsWith('/bookings/bk-cancel-1/cancel/') && init?.method === 'POST') {
+          return json({ ...bookingResponse, status: 'CANCELLED' })
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /My bookings/i }))
+    expect(await screen.findByText('ZXCVB98765')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(await screen.findByText('CANCELLED')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
+  })
 })

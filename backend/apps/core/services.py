@@ -243,3 +243,39 @@ def confirm_booking(*, user, hold_id, token, idempotency_key=""):
     if outcome_error is not None:
         raise outcome_error
     return booking, created
+
+
+def cancel_booking(*, user, booking_id):
+    # Find the booking for this user first (404 reveals nothing about other users).
+    booking_ref = Booking.objects.filter(pk=booking_id, user=user).first()
+    if not booking_ref:
+        raise ReservationError("Booking not found.", "not_found", status_code=404)
+
+    event_seat_ids = sorted(
+        set(SeatClaim.objects.filter(hold_id=booking_ref.hold_id).values_list("event_seat_id", flat=True))
+    )
+
+    with transaction.atomic():
+        # Strict lock order: EventSeats sorted by id FIRST, then Hold, then Booking.
+        if event_seat_ids:
+            list(EventSeat.objects.select_for_update().filter(id__in=event_seat_ids).order_by("id"))
+        hold = Hold.objects.select_for_update().filter(pk=booking_ref.hold_id, user=user).first()
+        booking = (
+            Booking.objects.select_for_update()
+            .select_related("event__venue")
+            .filter(pk=booking_id, user=user)
+            .first()
+        )
+        if not booking or not hold:
+            raise ReservationError("Booking not found.", "not_found", status_code=404)
+        if booking.status == Booking.Status.CANCELLED:
+            return booking, False
+
+        now = timezone.now()
+        booking.status = Booking.Status.CANCELLED
+        booking.save(update_fields=["status"])
+        hold.status = Hold.Status.CANCELLED
+        hold.save(update_fields=["status", "updated_at"])
+        SeatClaim.objects.filter(hold=hold, released_at__isnull=True).update(released_at=now)
+
+    return booking, True

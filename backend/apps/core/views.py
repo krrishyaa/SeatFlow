@@ -8,7 +8,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from .models import Booking, Event, EventSeat, Hold, SeatClaim
-from .services import ReservationError, confirm_booking, create_hold, release_hold
+from .services import ReservationError, cancel_booking, confirm_booking, create_hold, release_hold
 
 User = get_user_model()
 
@@ -240,3 +240,13 @@ def my_bookings(request):
         .order_by("-created_at")
     )
     return Response([booking_data(item) for item in qs])
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def cancel_user_booking(request, booking_id):
+    def run():
+        booking, _ = cancel_booking(user=request.user, booking_id=booking_id)
+        return Response(booking_data(booking), status=200)
+
+    return service_response(run)

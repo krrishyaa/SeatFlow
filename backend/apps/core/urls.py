@@ -15,4 +15,5 @@ urlpatterns = [
     path("holds/<int:hold_id>/confirm/", views.confirm),
     path("holds/<int:hold_id>/", views.release),
     path("bookings/", views.my_bookings),
+    path("bookings/<uuid:booking_id>/cancel/", views.cancel_user_booking),
 ]

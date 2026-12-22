@@ -148,6 +148,7 @@ class SeatClaim(models.Model):
 class Booking(models.Model):
     class Status(models.TextChoices):
         CONFIRMED = "CONFIRMED", "Confirmed"
+        CANCELLED = "CANCELLED", "Cancelled"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="bookings")
@@ -174,6 +175,6 @@ class Booking(models.Model):
 
 class BookingSeat(models.Model):
     booking = models.ForeignKey(Booking, on_delete=models.CASCADE, related_name="booking_seats")
-    event_seat = models.OneToOneField(EventSeat, on_delete=models.PROTECT, related_name="booking_allocation")
+    event_seat = models.ForeignKey(EventSeat, on_delete=models.PROTECT, related_name="booking_allocations")
     price_at_booking = models.DecimalField(max_digits=9, decimal_places=2)
     created_at = models.DateTimeField(auto_now_add=True)

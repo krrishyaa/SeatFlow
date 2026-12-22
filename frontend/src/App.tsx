@@ -112,6 +112,7 @@ function App() {
   const [authBusy, setAuthBusy] = useState(false)
   const [holdBusy, setHoldBusy] = useState(false)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [loading, setLoading] = useState(true)
   const [view, setView] = useState<'discover' | 'bookings'>('discover')
@@ -289,6 +290,20 @@ function App() {
       if (active) await refreshMap(active.id).catch(() => {})
     } finally {
       setConfirmBusy(false)
+    }
+  }
+
+  const cancelBooking = async (bookingId: string) => {
+    if (cancellingId) return
+    setCancellingId(bookingId)
+    try {
+      const updated = await api<Booking>(`/bookings/${bookingId}/cancel/`, { method: 'POST' })
+      setBookings(list => list.map(item => (item.id === bookingId ? updated : item)))
+      setMessage('Booking cancelled. Your seats are available again.')
+    } catch (error) {
+      setMessage((error as Error).message)
+    } finally {
+      setCancellingId(null)
     }
   }
 
@@ -730,7 +745,20 @@ function App() {
                     <span>REFERENCE</span>
                     <b>{item.reference}</b>
                   </div>
-                  <span className="confirmed-tag">CONFIRMED</span>
+                  <div className="booking-actions">
+                    <span className={item.status === 'CANCELLED' ? 'cancelled-tag' : 'confirmed-tag'}>
+                      {item.status}
+                    </span>
+                    {item.status === 'CONFIRMED' && (
+                      <button
+                        className="cancel-booking-button"
+                        disabled={cancellingId === item.id}
+                        onClick={() => cancelBooking(item.id)}
+                      >
+                        {cancellingId === item.id ? 'Cancelling…' : 'Cancel'}
+                      </button>
+                    )}
+                  </div>
                 </article>
               ))}
             </div>
