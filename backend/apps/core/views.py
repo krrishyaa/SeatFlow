@@ -1,4 +1,7 @@
 from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
@@ -46,11 +49,21 @@ def register(request):
     email = str(request.data.get("email", "")).strip().lower()
     password = str(request.data.get("password", ""))
     name = str(request.data.get("name", "")).strip()
-    if not email or "@" not in email or len(password) < 8 or not name:
+    if not email or len(email) > 150 or not name:
         return Response(
-            {"detail": "Name, valid email, and password of at least 8 characters are required."},
+            {"detail": "Name, valid email (max 150 characters), and password are required."},
             status=400,
         )
+    try:
+        validate_email(email)
+    except ValidationError:
+        return Response({"detail": "Enter a valid email address."}, status=400)
+    if len(password) < 8 or len(password) > 128:
+        return Response({"detail": "Password must be between 8 and 128 characters."}, status=400)
+    try:
+        validate_password(password, user=User(username=email, email=email, first_name=name[:150]))
+    except ValidationError as exc:
+        return Response({"detail": " ".join(exc.messages)}, status=400)
     if User.objects.filter(username=email).exists():
         return Response({"detail": "An account with this email already exists."}, status=409)
     user = User.objects.create_user(username=email, email=email, password=password, first_name=name[:150])

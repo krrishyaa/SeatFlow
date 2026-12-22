@@ -322,3 +322,30 @@ class ThrottleTests(TestCase):
         statuses = [client.get("/api/holds/").status_code for _ in range(31)]
         self.assertEqual(statuses[:30], [200] * 30)
         self.assertEqual(statuses[30], 429)
+
+
+class AuthValidationTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_register_validates_email_length_and_password_strength(self):
+        client = APIClient()
+        bad_payloads = [
+            {"name": "A", "email": "@", "password": "Strong-Password-99!"},
+            {"name": "A", "email": "a" * 150 + "@b.com", "password": "Strong-Password-99!"},
+            {"name": "A", "email": "weak@example.test", "password": "password"},
+            {"name": "A", "email": "longpw@example.test", "password": "X" * 129},
+        ]
+        for payload in bad_payloads:
+            resp = client.post("/api/auth/register/", payload, format="json")
+            self.assertEqual(resp.status_code, 400, msg=payload)
+
+        ok = client.post(
+            "/api/auth/register/",
+            {"name": "Good User", "email": "good@example.test", "password": "Unique-Horse-Battery-99!"},
+            format="json",
+        )
+        self.assertEqual(ok.status_code, 201)
