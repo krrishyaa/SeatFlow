@@ -2,6 +2,7 @@ from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
+from django.db import IntegrityError
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
@@ -85,7 +86,10 @@ def register(request):
         return Response({"detail": " ".join(exc.messages)}, status=400)
     if User.objects.filter(username=email).exists():
         return Response({"detail": "An account with this email already exists."}, status=409)
-    user = User.objects.create_user(username=email, email=email, password=password, first_name=name[:150])
+    try:
+        user = User.objects.create_user(username=email, email=email, password=password, first_name=name[:150])
+    except IntegrityError:
+        return Response({"detail": "An account with this email already exists."}, status=409)
     login(request, user)
     return Response({"id": user.pk, "email": user.email, "name": user.first_name}, status=201)
 

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -477,6 +478,16 @@ class AuthValidationTests(TestCase):
             HTTP_X_CSRFTOKEN=token,
         )
         self.assertEqual(login_resp.status_code, 200)
+
+    def test_register_integrity_error_returns_409(self):
+        client = APIClient()
+        with patch.object(User.objects, "create_user", side_effect=IntegrityError("duplicate")):
+            resp = client.post(
+                "/api/auth/register/",
+                {"name": "Race", "email": "race@example.test", "password": "Unique-Horse-Battery-99!"},
+                format="json",
+            )
+        self.assertEqual(resp.status_code, 409)
 
 
 class ProductionSettingsTests(TestCase):
