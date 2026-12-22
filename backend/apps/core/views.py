@@ -32,6 +32,10 @@ class HoldRateThrottle(SimpleRateThrottle):
         return self.cache_format % {"scope": self.scope, "ident": ident}
 
 
+def _json_dict(request):
+    return request.data if isinstance(request.data, dict) else None
+
+
 @ensure_csrf_cookie
 def csrf(request):
     return JsonResponse({"detail": "CSRF cookie set"})
@@ -48,9 +52,17 @@ def health(request):
 @throttle_classes([AuthRateThrottle])
 def register(request):
     CookieSessionAuthentication().enforce_csrf(request)
-    email = str(request.data.get("email", "")).strip().lower()
-    password = str(request.data.get("password", ""))
-    name = str(request.data.get("name", "")).strip()
+    data = _json_dict(request)
+    if data is None:
+        return Response({"detail": "Request body must be a JSON object."}, status=400)
+    raw_email = data.get("email", "")
+    raw_password = data.get("password", "")
+    raw_name = data.get("name", "")
+    if not all(isinstance(v, str) for v in (raw_email, raw_password, raw_name)):
+        return Response({"detail": "Name, email, and password must be strings."}, status=400)
+    email = raw_email.strip().lower()
+    password = raw_password
+    name = raw_name.strip()
     if not email or len(email) > 150 or not name:
         return Response(
             {"detail": "Name, valid email (max 150 characters), and password are required."},
@@ -78,8 +90,15 @@ def register(request):
 @throttle_classes([AuthRateThrottle])
 def auth_login(request):
     CookieSessionAuthentication().enforce_csrf(request)
-    email = str(request.data.get("email", "")).strip().lower()
-    user = authenticate(request, username=email, password=request.data.get("password", ""))
+    data = _json_dict(request)
+    if data is None:
+        return Response({"detail": "Request body must be a JSON object."}, status=400)
+    raw_email = data.get("email", "")
+    raw_password = data.get("password", "")
+    if not isinstance(raw_email, str) or not isinstance(raw_password, str):
+        return Response({"detail": "Email and password must be strings."}, status=400)
+    email = raw_email.strip().lower()
+    user = authenticate(request, username=email, password=raw_password)
     if not user:
         return Response({"detail": "Email or password is incorrect."}, status=401)
     login(request, user)
@@ -217,10 +236,13 @@ def hold(request):
         ])
 
     def run():
+        data = _json_dict(request)
+        if data is None:
+            return Response({"detail": "Request body must be a JSON object."}, status=400)
         result = create_hold(
             user=request.user,
-            event_id=request.data.get("event_id"),
-            seat_ids=request.data.get("seat_ids", []),
+            event_id=data.get("event_id"),
+            seat_ids=data.get("seat_ids", []),
         )
         return Response(result, status=201)
 
@@ -231,15 +253,25 @@ def hold(request):
 @permission_classes([IsAuthenticated])
 def confirm(request, hold_id):
     def run():
-        token = str(request.data.get("hold_token", ""))
-        key = request.headers.get("Idempotency-Key") or request.data.get("idempotency_key", "")
-        if not token:
+        data = _json_dict(request)
+        if data is None:
+            return Response({"detail": "Request body must be a JSON object."}, status=400)
+        token = data.get("hold_token", "")
+        if not isinstance(token, str) or not token:
             return Response({"detail": "hold_token is required."}, status=400)
+        header_key = request.headers.get("Idempotency-Key")
+        body_key = data.get("idempotency_key", "")
+        if header_key is not None:
+            key = header_key
+        elif isinstance(body_key, str):
+            key = body_key
+        else:
+            return Response({"detail": "Idempotency-Key must be a string."}, status=400)
         booking, created = confirm_booking(
             user=request.user,
             hold_id=hold_id,
             token=token,
-            idempotency_key=str(key),
+            idempotency_key=key,
         )
         return Response(booking_data(booking), status=201 if created else 200)
 

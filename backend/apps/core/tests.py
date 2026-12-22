@@ -313,6 +313,52 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(resp.json()["code"], "idempotency_key_reused")
         self.assertEqual(Booking.objects.count(), 1)
 
+    def test_malformed_json_and_wrong_types_return_400(self):
+        client = APIClient()
+        cache.clear()
+        self.assertEqual(client.post("/api/auth/login/", ["bad"], format="json").status_code, 400)
+        self.assertEqual(client.post("/api/auth/register/", ["bad"], format="json").status_code, 400)
+        self.assertEqual(
+            client.post("/api/auth/register/", {"name": "A", "email": ["a@b.com"], "password": 12345678}, format="json").status_code,
+            400,
+        )
+
+        client.force_authenticate(self.user)
+        self.assertEqual(client.post("/api/holds/", ["bad"], format="json").status_code, 400)
+        self.assertEqual(
+            client.post("/api/holds/", {"event_id": True, "seat_ids": [self.seats[0].pk]}, format="json").status_code,
+            400,
+        )
+        self.assertEqual(
+            client.post("/api/holds/", {"event_id": self.event.pk, "seat_ids": [True]}, format="json").status_code,
+            400,
+        )
+        self.assertEqual(
+            client.post("/api/holds/", {"event_id": self.event.pk, "seat_ids": [self.seats[0].pk + 0.9]}, format="json").status_code,
+            400,
+        )
+        held = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        self.assertEqual(
+            client.post(f"/api/holds/{held['hold_id']}/confirm/", ["bad"], format="json").status_code,
+            400,
+        )
+        self.assertEqual(
+            client.post(
+                f"/api/holds/{held['hold_id']}/confirm/",
+                {"hold_token": held["hold_token"], "idempotency_key": ["k"]},
+                format="json",
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            client.post(
+                f"/api/holds/{held['hold_id']}/confirm/",
+                {"hold_token": 12345},
+                format="json",
+            ).status_code,
+            400,
+        )
+
 
 class ThrottleTests(TestCase):
     def setUp(self):

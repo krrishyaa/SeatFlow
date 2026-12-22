@@ -28,11 +28,12 @@ def digest_token(token: str) -> str:
 
 
 def create_hold(*, user, event_id, seat_ids):
-    if not isinstance(seat_ids, (list, tuple)):
-        raise ReservationError("seat_ids must be a list of seat IDs.", "invalid_seats", status_code=400)
-    parsed = [int(value) for value in seat_ids]
-    ids = sorted(set(parsed))
-    if not ids or len(ids) != len(parsed):
+    if type(event_id) is not int or event_id <= 0:
+        raise ReservationError("event_id must be a positive integer.", "invalid_event", status_code=400)
+    if not isinstance(seat_ids, (list, tuple)) or not all(type(value) is int and value > 0 for value in seat_ids):
+        raise ReservationError("seat_ids must be a list of positive integers.", "invalid_seats", status_code=400)
+    ids = sorted(set(seat_ids))
+    if not ids or len(ids) != len(seat_ids):
         raise ReservationError("Choose one or more distinct seats.", "invalid_seats", status_code=400)
     max_seats = getattr(settings, "MAX_SEATS_PER_HOLD", 6)
     if len(ids) > max_seats:
