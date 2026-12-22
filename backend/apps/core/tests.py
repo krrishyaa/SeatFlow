@@ -679,3 +679,18 @@ class ProductionSettingsTests(TestCase):
         for ref in uses:
             self.assertRegex(ref, r"@[0-9a-f]{40}$", msg=f"Unpinned action ref: {ref}")
         self.assertIn("check --deploy --fail-level WARNING", text)
+
+    def test_cors_preflight_allows_idempotency_key_header(self):
+        from django.conf import settings
+
+        client = APIClient()
+        origin = settings.CORS_ALLOWED_ORIGINS[0]
+        resp = client.options(
+            "/api/holds/1/confirm/",
+            HTTP_ORIGIN=origin,
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type,x-csrftoken,idempotency-key",
+        )
+        self.assertEqual(resp.status_code, 200)
+        allow_headers = resp.headers.get("Access-Control-Allow-Headers", "").lower()
+        self.assertIn("idempotency-key", allow_headers)
