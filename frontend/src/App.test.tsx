@@ -292,4 +292,76 @@ describe('SeatFlow', () => {
     fireEvent.click(screen.getByRole('button', { name: /Release seats/i }))
     await waitFor(() => expect(screen.queryByRole('button', { name: /Release seats/i })).not.toBeInTheDocument())
   })
+
+  it('ticks the hold countdown down from server expires_at and clears expired holds', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-22T12:00:00Z'))
+    let seatMapCalls = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) {
+          return json({ id: 1, email: 'user@example.test', name: 'Test User' })
+        }
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) {
+          seatMapCalls += 1
+          return json(makeMap())
+        }
+        if (url.pathname.endsWith('/holds/') && init?.method === 'POST') {
+          return json(
+            {
+              hold_id: 99,
+              hold_token: 'tok-expire',
+              expires_at: new Date('2026-12-22T12:00:05Z').toISOString(),
+              seat_ids: [11],
+            },
+            201
+          )
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    const { act } = await import('@testing-library/react')
+    const flush = async () => {
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    }
+
+    render(<App />)
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: /Find your seats/i }))
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: 'A1, available' }))
+    fireEvent.click(screen.getByRole('button', { name: /Hold 1 seat/i }))
+    await flush()
+
+    expect(screen.getByTestId('countdown-timer').textContent).toBe('00:05')
+    const callsBeforeExpiry = seatMapCalls
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000)
+    })
+    expect(screen.getByTestId('countdown-timer').textContent).toBe('00:03')
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+    })
+    await flush()
+
+    expect(screen.queryByTestId('countdown-timer')).not.toBeInTheDocument()
+    expect(screen.getByText(/Your hold expired\. Those seats are available again\./i)).toBeInTheDocument()
+    expect(seatMapCalls).toBeGreaterThan(callsBeforeExpiry)
+  })
 })
