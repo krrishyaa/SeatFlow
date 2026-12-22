@@ -422,4 +422,59 @@ describe('SeatFlow', () => {
     expect(keys[0]).toBeTruthy()
     expect(keys[1]).toBe(keys[0])
   })
+
+  it('positions seats by grid coordinates, closes auth dialog on Escape, and reuses existing CSRF cookie', async () => {
+    document.cookie = 'csrftoken=existing-csrf-token'
+    let csrfCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          csrfCalls += 1
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) return json({ detail: 'Unauthorized' }, 401)
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) {
+          return json({
+            event,
+            zones: [
+              {
+                id: 1,
+                name: 'Platinum',
+                description: 'Front rows',
+                seats: [
+                  { id: 11, label: 'B3', row: 'B', number: 3, grid_row: 2, grid_column: 3, type: 'PREMIUM', status: 'AVAILABLE' },
+                ],
+              },
+            ],
+          })
+        }
+        if (url.pathname.endsWith('/auth/login/') && init?.method === 'POST') {
+          return json({ id: 1, email: 'user@example.test', name: 'Test User' })
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /Find your seats/i }))
+    const seatBtn = await screen.findByRole('button', { name: 'B3, available' })
+    expect(seatBtn.style.gridRow).toBe('2')
+    expect(seatBtn.style.gridColumn).toBe('3')
+
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/i }))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/i }))
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'user@example.test' } })
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'short' } })
+    const buttons = screen.getAllByRole('button', { name: /Sign in/i })
+    fireEvent.click(buttons[buttons.length - 1])
+    expect(await screen.findByText('Test User')).toBeInTheDocument()
+    expect(csrfCalls).toBe(0)
+  })
 })
