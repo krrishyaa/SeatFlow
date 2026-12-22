@@ -159,4 +159,4 @@ jobs:
           SEMGREP_SEND_METRICS: "off"
         run: |
           pip install semgrep
-          semgrep scan --config p/owasp-top-ten --config p/django --config p/typescript --error
+          semgrep scan --config p/owasp-top-ten --config p/django --config p/typescript --no-git-ignore --exclude migrations --exclude __pycache__ --error backend/apps backend/config frontend/src e2e

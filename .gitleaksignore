@@ -1,0 +1,2 @@
+# False positive: function parameter `idempotency_key=""` in confirm_booking() signature (not a secret).
+62ef786ced6607dc7efe03caf5515831fcabcfb6:backend/apps/core/services.py:generic-api-key:167
