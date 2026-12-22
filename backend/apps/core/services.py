@@ -267,20 +267,36 @@ def confirm_booking(*, user, hold_id, token, idempotency_key=""):
                 )
             else:
                 # 6. Create booking and mark hold confirmed; claims stay unreleased.
-                booking = Booking.objects.create(
-                    user=user,
-                    event=hold.event,
-                    hold=hold,
-                    booking_reference=secrets.token_hex(5).upper(),
-                    idempotency_key=idempotency_key,
-                    confirmed_at=now,
-                )
-                BookingSeat.objects.bulk_create(
-                    [BookingSeat(booking=booking, event_seat=row, price_at_booking=row.price) for row in locked_seats]
-                )
-                hold.status = Hold.Status.CONFIRMED
-                hold.save(update_fields=["status", "updated_at"])
-                created = True
+                try:
+                    with transaction.atomic():
+                        booking = Booking.objects.create(
+                            user=user,
+                            event=hold.event,
+                            hold=hold,
+                            booking_reference=secrets.token_hex(5).upper(),
+                            idempotency_key=idempotency_key,
+                            confirmed_at=now,
+                        )
+                        BookingSeat.objects.bulk_create(
+                            [BookingSeat(booking=booking, event_seat=row, price_at_booking=row.price) for row in locked_seats]
+                        )
+                        hold.status = Hold.Status.CONFIRMED
+                        hold.save(update_fields=["status", "updated_at"])
+                        created = True
+                except IntegrityError:
+                    if (
+                        idempotency_key
+                        and Booking.objects.filter(user=user, idempotency_key=idempotency_key)
+                        .exclude(hold=hold)
+                        .exists()
+                    ):
+                        outcome_error = ReservationError(
+                            "This Idempotency-Key was already used for a different reservation.",
+                            "idempotency_key_reused",
+                            status_code=409,
+                        )
+                    else:
+                        raise
 
     if outcome_error is not None:
         raise outcome_error

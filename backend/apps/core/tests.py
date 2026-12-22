@@ -292,6 +292,27 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(new_booking.status, Booking.Status.CONFIRMED)
         self.assertEqual(new_booking.booking_seats.count(), 1)
 
+    def test_reusing_idempotency_key_across_holds_returns_409(self):
+        hold1 = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        confirm_booking(
+            user=self.user,
+            hold_id=hold1["hold_id"],
+            token=hold1["hold_token"],
+            idempotency_key="shared-key",
+        )
+        hold2 = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
+        client = APIClient()
+        client.force_authenticate(self.user)
+        resp = client.post(
+            f"/api/holds/{hold2['hold_id']}/confirm/",
+            {"hold_token": hold2["hold_token"]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="shared-key",
+        )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["code"], "idempotency_key_reused")
+        self.assertEqual(Booking.objects.count(), 1)
+
 
 class ThrottleTests(TestCase):
     def setUp(self):
