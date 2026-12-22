@@ -531,3 +531,15 @@ class ProductionSettingsTests(TestCase):
             "WARNING",
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
+
+    def test_seed_demo_skips_demo_user_when_debug_false(self):
+        from django.core.management import call_command
+
+        with override_settings(DEBUG=False):
+            with patch.dict(os.environ, {"SEED_DEMO_USER": "", "DEMO_USER_PASSWORD": ""}, clear=False):
+                call_command("seed_demo", verbosity=0)
+        self.assertFalse(User.objects.filter(username="demo@seatflow.local").exists())
+
+        with override_settings(DEBUG=True):
+            call_command("seed_demo", verbosity=0)
+        self.assertTrue(User.objects.filter(username="demo@seatflow.local").exists())

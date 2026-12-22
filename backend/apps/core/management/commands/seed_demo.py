@@ -1,6 +1,8 @@
+import os
 from decimal import Decimal
 from datetime import datetime, timedelta
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
 from django.utils import timezone
@@ -70,14 +72,19 @@ class Command(BaseCommand):
                 price = Decimal("1500.00") if seat.seat_type == Seat.SeatType.PREMIUM else Decimal("800.00")
                 EventSeat.objects.get_or_create(event=event, seat=seat, defaults={"price": price})
 
-        # Optional low-privilege demo account for quick local testing.
-        demo_email = "demo@seatflow.local"
-        if not User.objects.filter(username=demo_email).exists():
-            User.objects.create_user(
-                username=demo_email,
-                email=demo_email,
-                password="demo-password-123",
-                first_name="Demo Guest",
-            )
+        # Only create the demo account in DEBUG mode or when explicitly opted in with DEMO_USER_PASSWORD.
+        seed_demo_user = settings.DEBUG or os.getenv("SEED_DEMO_USER", "").lower() == "true"
+        if seed_demo_user:
+            demo_email = "demo@seatflow.local"
+            demo_password = os.getenv("DEMO_USER_PASSWORD") or ("demo-password-123" if settings.DEBUG else "")
+            if not demo_password:
+                self.stdout.write(self.style.WARNING("Skipping demo user: set DEMO_USER_PASSWORD when DEBUG is false."))
+            elif not User.objects.filter(username=demo_email).exists():
+                User.objects.create_user(
+                    username=demo_email,
+                    email=demo_email,
+                    password=demo_password,
+                    first_name="Demo Guest",
+                )
 
         self.stdout.write(self.style.SUCCESS("Demo venues, zones, seats, events, and inventory are ready."))

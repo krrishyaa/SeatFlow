@@ -130,6 +130,6 @@ Run against local PostgreSQL 18 (`SeatFlow` database, Python 3.14.11, Django 6.1
 
 ## Deployment Notes
 
-- **API + PostgreSQL**: Deploy `backend/` on Render (or equivalent) with `DJANGO_DEBUG=false`, a strong `DJANGO_SECRET_KEY`, explicit `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS`, and managed PostgreSQL (`DATABASE_URL`). Run `python manage.py migrate` and `python manage.py seed_demo` during deploy.
+- **API + PostgreSQL**: Deploy `backend/` on Render (or equivalent) with `DJANGO_DEBUG=false`, a strong `DJANGO_SECRET_KEY`, explicit `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS`, and managed PostgreSQL (`DATABASE_URL`). Run `python manage.py migrate` during deploy. `seed_demo` skips creating the demo user when `DJANGO_DEBUG=false` unless you explicitly set `SEED_DEMO_USER=true` and `DEMO_USER_PASSWORD`.
 - **Frontend**: Deploy `frontend/` on Vercel with `VITE_API_URL` pointing to the deployed API URL.
 - When `DJANGO_DEBUG=false`, session and CSRF cookies automatically enable `Secure`, `HttpOnly`, and `SameSite=Lax`.
