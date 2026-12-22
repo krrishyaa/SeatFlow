@@ -110,6 +110,37 @@ class ReservationServiceTests(TestCase):
         live = SeatClaim.objects.filter(event_seat=self.inventory[0], released_at__isnull=True).get()
         self.assertEqual(live.hold_id, fresh["hold_id"])
 
+    def test_partial_expiry_releases_all_sibling_claims(self):
+        old = create_hold(
+            user=self.other, event_id=self.event.pk, seat_ids=[self.seats[0].pk, self.seats[1].pk]
+        )
+        Hold.objects.filter(pk=old["hold_id"]).update(expires_at=timezone.now() - timedelta(seconds=1))
+        create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+
+        self.assertEqual(Hold.objects.get(pk=old["hold_id"]).status, Hold.Status.EXPIRED)
+        self.assertEqual(
+            SeatClaim.objects.filter(hold_id=old["hold_id"], released_at__isnull=True).count(),
+            0,
+        )
+        reclaimed = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
+        self.assertEqual(reclaimed["seat_ids"], [self.seats[1].pk])
+
+    def test_already_stuck_expired_hold_claim_is_reclaimed(self):
+        stuck_hold = Hold.objects.create(
+            user=self.other,
+            event=self.event,
+            token_digest="c" * 64,
+            expires_at=timezone.now() - timedelta(minutes=5),
+            status=Hold.Status.EXPIRED,
+        )
+        stuck_claim = SeatClaim.objects.create(event_seat=self.inventory[2], hold=stuck_hold)
+
+        fresh = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[2].pk])
+        stuck_claim.refresh_from_db()
+        self.assertIsNotNone(stuck_claim.released_at)
+        live = SeatClaim.objects.filter(event_seat=self.inventory[2], released_at__isnull=True).get()
+        self.assertEqual(live.hold_id, fresh["hold_id"])
+
     def test_confirm_after_expiry_or_wrong_token_rejected_with_no_booking(self):
         hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
         # Wrong token

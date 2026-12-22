@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import Booking, BookingSeat, Event, EventSeat, Hold, SeatClaim
@@ -15,6 +16,11 @@ class ReservationError(Exception):
         self.code = code
         self.status_code = status_code
         super().__init__(message)
+
+
+class _RetryWithExpandedLocks(Exception):
+    def __init__(self, lock_ids):
+        self.lock_ids = lock_ids
 
 
 def digest_token(token: str) -> str:
@@ -35,91 +41,127 @@ def create_hold(*, user, event_id, seat_ids):
     token = secrets.token_urlsafe(32)
     now = timezone.now()
     expiry = now + timedelta(seconds=settings.SEAT_HOLD_SECONDS)
+    lock_event_seat_ids = None
 
     try:
-        with transaction.atomic():
-            # Strict lock order: EventSeats sorted by id FIRST, then Hold.
-            rows = list(
-                EventSeat.objects.select_for_update()
-                .filter(event_id=event_id, seat_id__in=ids)
-                .select_related("seat__zone")
-                .order_by("id")
-            )
-            if len(rows) != len(ids):
-                raise ReservationError(
-                    "One or more seats do not belong to this event.",
-                    "invalid_seats",
-                    status_code=400,
-                )
+        for _attempt in range(3):
+            try:
+                with transaction.atomic():
+                    # Strict lock order: EventSeats sorted by id FIRST, then Hold.
+                    if lock_event_seat_ids is None:
+                        locked_rows = list(
+                            EventSeat.objects.select_for_update()
+                            .filter(event_id=event_id, seat_id__in=ids)
+                            .select_related("seat__zone")
+                            .order_by("id")
+                        )
+                        rows = locked_rows
+                    else:
+                        locked_rows = list(
+                            EventSeat.objects.select_for_update()
+                            .filter(id__in=lock_event_seat_ids)
+                            .select_related("seat__zone")
+                            .order_by("id")
+                        )
+                        rows = [row for row in locked_rows if row.event_id == event_id and row.seat_id in ids]
 
-            event = Event.objects.filter(pk=event_id).first()
-            if not event or event.booking_status != Event.BookingStatus.OPEN or event.start_time <= now:
-                raise ReservationError(
-                    "This event is not accepting reservations.",
-                    "event_closed",
-                    status_code=409,
-                )
+                    if len(rows) != len(ids):
+                        raise ReservationError(
+                            "One or more seats do not belong to this event.",
+                            "invalid_seats",
+                            status_code=400,
+                        )
 
-            for row in rows:
-                if row.seat.zone.venue_id != event.venue_id or not row.seat.is_active:
-                    raise ReservationError(
-                        "One or more seats are not bookable.",
-                        "invalid_seats",
-                        status_code=400,
+                    event = Event.objects.filter(pk=event_id).first()
+                    if not event or event.booking_status != Event.BookingStatus.OPEN or event.start_time <= now:
+                        raise ReservationError(
+                            "This event is not accepting reservations.",
+                            "event_closed",
+                            status_code=409,
+                        )
+
+                    for row in rows:
+                        if row.seat.zone.venue_id != event.venue_id or not row.seat.is_active:
+                            raise ReservationError(
+                                "One or more seats are not bookable.",
+                                "invalid_seats",
+                                status_code=400,
+                            )
+
+                    event_seat_ids = [row.id for row in rows]
+                    locked_id_set = {row.id for row in locked_rows}
+                    live_claims = list(
+                        SeatClaim.objects.filter(event_seat_id__in=event_seat_ids, released_at__isnull=True)
+                        .select_related("hold")
+                        .order_by("hold_id", "id")
                     )
 
-            event_seat_ids = [row.id for row in rows]
-            live_claims = list(
-                SeatClaim.objects.filter(event_seat_id__in=event_seat_ids, released_at__isnull=True)
-                .select_related("hold")
-                .order_by("hold_id", "id")
-            )
+                    # Reclaim both expired active holds and any pre-existing stuck claims on expired holds.
+                    expired_hold_ids = sorted(
+                        {
+                            claim.hold_id
+                            for claim in live_claims
+                            if claim.hold.status == Hold.Status.EXPIRED
+                            or (claim.hold.status == Hold.Status.ACTIVE and claim.hold.expires_at <= now)
+                        }
+                    )
+                    if expired_hold_ids:
+                        sibling_seat_ids = set(
+                            SeatClaim.objects.filter(hold_id__in=expired_hold_ids, released_at__isnull=True)
+                            .values_list("event_seat_id", flat=True)
+                        )
+                        if not sibling_seat_ids.issubset(locked_id_set):
+                            raise _RetryWithExpandedLocks(sorted(locked_id_set | sibling_seat_ids))
 
-            # Release expired unconfirmed holds' claims.
-            expired_hold_ids = sorted(
-                {
-                    claim.hold_id
-                    for claim in live_claims
-                    if claim.hold.status == Hold.Status.ACTIVE and claim.hold.expires_at <= now
-                }
-            )
-            if expired_hold_ids:
-                locked_expired = list(
-                    Hold.objects.select_for_update()
-                    .filter(id__in=expired_hold_ids, status=Hold.Status.ACTIVE, expires_at__lte=now)
-                    .order_by("id")
-                )
-                locked_expired_ids = [h.id for h in locked_expired]
-                if locked_expired_ids:
-                    SeatClaim.objects.filter(
+                        locked_expired = list(
+                            Hold.objects.select_for_update()
+                            .filter(id__in=expired_hold_ids)
+                            .filter(
+                                Q(status=Hold.Status.EXPIRED)
+                                | Q(status=Hold.Status.ACTIVE, expires_at__lte=now)
+                            )
+                            .order_by("id")
+                        )
+                        locked_expired_ids = [h.id for h in locked_expired]
+                        if locked_expired_ids:
+                            # Release ALL claims of each expired hold so no sibling seat is left stuck.
+                            SeatClaim.objects.filter(
+                                hold_id__in=locked_expired_ids,
+                                released_at__isnull=True,
+                            ).update(released_at=now)
+                            Hold.objects.filter(id__in=locked_expired_ids, status=Hold.Status.ACTIVE).update(
+                                status=Hold.Status.EXPIRED,
+                                updated_at=now,
+                            )
+
+                    remaining_live = SeatClaim.objects.filter(
                         event_seat_id__in=event_seat_ids,
-                        hold_id__in=locked_expired_ids,
                         released_at__isnull=True,
-                    ).update(released_at=now)
-                    Hold.objects.filter(id__in=locked_expired_ids).update(
-                        status=Hold.Status.EXPIRED,
-                        updated_at=now,
+                    ).exists()
+                    if remaining_live:
+                        raise ReservationError(
+                            "At least one selected seat was just taken. Please pick another seat.",
+                            "conflict",
+                            status_code=409,
+                        )
+
+                    hold = Hold.objects.create(
+                        user=user,
+                        event=event,
+                        token_digest=digest_token(token),
+                        expires_at=expiry,
+                        status=Hold.Status.ACTIVE,
                     )
-
-            remaining_live = SeatClaim.objects.filter(
-                event_seat_id__in=event_seat_ids,
-                released_at__isnull=True,
-            ).exists()
-            if remaining_live:
-                raise ReservationError(
-                    "At least one selected seat was just taken. Please pick another seat.",
-                    "conflict",
-                    status_code=409,
-                )
-
-            hold = Hold.objects.create(
-                user=user,
-                event=event,
-                token_digest=digest_token(token),
-                expires_at=expiry,
-                status=Hold.Status.ACTIVE,
+                    SeatClaim.objects.bulk_create([SeatClaim(event_seat=row, hold=hold) for row in rows])
+                    break
+            except _RetryWithExpandedLocks as retry:
+                lock_event_seat_ids = retry.lock_ids
+        else:
+            raise ReservationError(
+                "At least one selected seat was just taken. Please pick another seat.",
+                "conflict",
+                status_code=409,
             )
-            SeatClaim.objects.bulk_create([SeatClaim(event_seat=row, hold=hold) for row in rows])
     except IntegrityError as exc:
         raise ReservationError(
             "At least one selected seat was just taken. Please pick another seat.",
