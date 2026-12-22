@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -268,6 +269,41 @@ class ReservationServiceTests(TestCase):
         SeatClaim.objects.create(event_seat=self.inventory[0], hold=hold1)
         with self.assertRaises(IntegrityError):
             SeatClaim.objects.create(event_seat=self.inventory[0], hold=hold2)
+
+    def test_event_seat_rejects_negative_price_and_seat_claim_clean_checks_event(self):
+        other_event = Event.objects.create(
+            venue=self.venue,
+            title="Other Show",
+            start_time=timezone.now() + timedelta(days=5),
+            end_time=timezone.now() + timedelta(days=5, hours=2),
+        )
+        from django.db import transaction
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                EventSeat.objects.create(event=other_event, seat=self.seats[0], price=Decimal("-1.00"))
+
+        valid_es = EventSeat.objects.create(event=other_event, seat=self.seats[0], price=Decimal("10.00"))
+        hold = Hold.objects.create(
+            user=self.user,
+            event=self.event,
+            token_digest="d" * 64,
+            expires_at=timezone.now() + timedelta(minutes=5),
+        )
+        with self.assertRaises(ValidationError):
+            SeatClaim(event_seat=valid_es, hold=hold).clean()
+
+    def test_confirm_retries_on_booking_reference_collision(self):
+        first = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        second = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
+        confirm_booking(user=self.user, hold_id=first["hold_id"], token=first["hold_token"])
+        dup_ref = Booking.objects.get(hold_id=first["hold_id"]).booking_reference.lower()
+        with patch("apps.core.services.secrets.token_hex", side_effect=[dup_ref, "abcde12345"]):
+            booking, created = confirm_booking(
+                user=self.user, hold_id=second["hold_id"], token=second["hold_token"]
+            )
+        self.assertTrue(created)
+        self.assertEqual(booking.booking_reference, "ABCDE12345")
 
     def test_api_discovery_and_seat_map_never_exposes_holder(self):
         create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
