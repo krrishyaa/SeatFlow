@@ -190,6 +190,7 @@ describe('SeatFlow', () => {
         if (url.pathname.endsWith('/bookings/')) {
           return json([bookingResponse])
         }
+        if (url.pathname.endsWith('/holds/') && (!init?.method || init.method === 'GET')) return json([])
         return json({ detail: 'Not found' }, 404)
       })
     )
@@ -251,6 +252,7 @@ describe('SeatFlow', () => {
         }
         if (url.pathname.endsWith('/events/')) return json([event])
         if (url.pathname.endsWith('/bookings/')) return json([bookingResponse])
+        if (url.pathname.endsWith('/holds/')) return json([])
         if (url.pathname.endsWith('/bookings/bk-cancel-1/cancel/') && init?.method === 'POST') {
           return json({ ...bookingResponse, status: 'CANCELLED' })
         }
@@ -264,5 +266,30 @@ describe('SeatFlow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(await screen.findByText('CANCELLED')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
+  })
+
+  it('shows held seats in My bookings and releases them', async () => {
+    const held = {
+      id: 42,
+      expires_at: new Date(Date.now() + 120_000).toISOString(),
+      seats: ['A1'],
+      event,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/csrf/')) return json({})
+      if (url.pathname.endsWith('/auth/me/')) return json({ id: 1, email: 'user@example.test', name: 'Test User' })
+      if (url.pathname.endsWith('/events/')) return json([event])
+      if (url.pathname.endsWith('/bookings/')) return json([])
+      if (url.pathname.endsWith('/holds/')) return json([held])
+      if (url.pathname.endsWith('/holds/42/') && init?.method === 'DELETE') return json({ released: 1 })
+      return json({}, 404)
+    }))
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /My bookings/i }))
+    expect(await screen.findByText('Seats on hold')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Release seats/i }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Release seats/i })).not.toBeInTheDocument())
   })
 })

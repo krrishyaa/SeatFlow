@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api'
+const API = (import.meta.env.VITE_API_URL || `${window.location.origin}/api`).replace(/\/$/, '')
 const MAX_SEATS = 6
 
 type EventItem = {
@@ -36,6 +36,7 @@ type Booking = {
 }
 type MapData = { event: EventItem; zones: Zone[] }
 type HoldState = { id: number; token: string; expiry: number; labels: string[] }
+type PendingHold = { id: number; expires_at: string; seats: string[]; event: EventItem }
 
 class ApiError extends Error {
   status: number
@@ -54,10 +55,21 @@ function cookie(name: string) {
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method ?? 'GET').toUpperCase()
-  if (method !== 'GET' && method !== 'HEAD') {
-    await fetch(`${API}/csrf/`, { credentials: 'include' })
+  const request = async (url: string, init: RequestInit) => {
+    try {
+      return await fetch(url, init)
+    } catch {
+      throw new ApiError('Cannot reach the SeatFlow API. Check that the backend is running and try again.', 0)
+    }
   }
-  const response = await fetch(`${API}${path}`, {
+  if (method !== 'GET' && method !== 'HEAD') {
+    const csrfResponse = await request(`${API}/csrf/`, { credentials: 'include' })
+    if ([500, 502, 503, 504].includes(csrfResponse.status)) {
+      throw new ApiError('Cannot reach the SeatFlow API. Check that the backend is running and try again.', csrfResponse.status)
+    }
+    if (!csrfResponse.ok) throw new ApiError('Could not initialize the reservation request. Please try again.', csrfResponse.status)
+  }
+  const response = await request(`${API}${path}`, {
     credentials: 'include',
     ...options,
     headers: {
@@ -96,6 +108,9 @@ function App() {
   const [eventsError, setEventsError] = useState('')
   const [user, setUser] = useState<User | null>(null)
   const [bookings, setBookings] = useState<Booking[]>([])
+  const [pendingHolds, setPendingHolds] = useState<PendingHold[]>([])
+  const [holdsError, setHoldsError] = useState('')
+  const [releasingId, setReleasingId] = useState<number | null>(null)
   const [bookingsLoading, setBookingsLoading] = useState(false)
   const [bookingsError, setBookingsError] = useState('')
   const [active, setActive] = useState<EventItem | null>(null)
@@ -108,6 +123,7 @@ function App() {
   const [remaining, setRemaining] = useState(0)
   const [booking, setBooking] = useState<Booking | null>(null)
   const [auth, setAuth] = useState<'login' | 'register' | null>(null)
+  const [openBookingsAfterLogin, setOpenBookingsAfterLogin] = useState(false)
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' })
   const [authBusy, setAuthBusy] = useState(false)
   const [holdBusy, setHoldBusy] = useState(false)
@@ -136,6 +152,16 @@ function App() {
       setBookingsError((error as Error).message)
     } finally {
       setBookingsLoading(false)
+    }
+  }, [user])
+
+  const refreshHolds = useCallback(async () => {
+    if (!user) return
+    setHoldsError('')
+    try {
+      setPendingHolds(await api<PendingHold[]>('/holds/'))
+    } catch (error) {
+      setHoldsError((error as Error).message)
     }
   }, [user])
 
@@ -170,8 +196,17 @@ function App() {
   useEffect(() => {
     if (view === 'bookings' && user) {
       void refreshBookings()
+      void refreshHolds()
     }
-  }, [view, user, refreshBookings])
+  }, [view, user, refreshBookings, refreshHolds])
+
+  useEffect(() => {
+    if (view !== 'bookings' || !pendingHolds.length) return
+    const timer = setInterval(() => {
+      setPendingHolds(list => list.filter(item => new Date(item.expires_at).getTime() > Date.now()))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [view, pendingHolds.length])
 
   useEffect(() => {
     if (!hold) return
@@ -231,7 +266,7 @@ function App() {
       setRemaining(Math.max(0, Math.ceil((expiry - Date.now()) / 1000)))
       setHold({ id: result.hold_id, token: result.hold_token, expiry, labels })
       setMessage('Seats held for you. Confirm before the timer ends.')
-      await refreshMap(active.id)
+      await refreshMap(active.id).catch(() => {})
     } catch (error) {
       const err = error as ApiError
       if (err.status === 409) {
@@ -251,8 +286,9 @@ function App() {
     setConfirmBusy(true)
     try {
       await api(`/holds/${hold.id}/`, { method: 'DELETE' })
-    } catch {
-      // Hold may already be expired; still clear local state and refresh.
+    } catch (error) {
+      setMessage((error as Error).message)
+      return
     } finally {
       setConfirmBusy(false)
     }
@@ -272,6 +308,7 @@ function App() {
         body: JSON.stringify({ hold_token: hold.token }),
       })
       setBooking(result)
+      setBookings(list => [result, ...list.filter(item => item.id !== result.id)])
       setHold(null)
       setSelected([])
       setMessage('Reservation confirmed. No payment was taken.')
@@ -299,11 +336,31 @@ function App() {
     try {
       const updated = await api<Booking>(`/bookings/${bookingId}/cancel/`, { method: 'POST' })
       setBookings(list => list.map(item => (item.id === bookingId ? updated : item)))
+      setBooking(current => current?.id === bookingId ? updated : current)
       setMessage('Booking cancelled. Your seats are available again.')
     } catch (error) {
       setMessage((error as Error).message)
     } finally {
       setCancellingId(null)
+    }
+  }
+
+  const releasePendingHold = async (id: number) => {
+    if (releasingId !== null) return
+    setReleasingId(id)
+    try {
+      await api(`/holds/${id}/`, { method: 'DELETE' })
+      setPendingHolds(list => list.filter(item => item.id !== id))
+      if (hold?.id === id) {
+        setHold(null)
+        setSelected([])
+      }
+      setMessage('Your held seats were released.')
+    } catch (error) {
+      setMessage((error as Error).message)
+      void refreshHolds()
+    } finally {
+      setReleasingId(null)
     }
   }
 
@@ -316,6 +373,11 @@ function App() {
       const result = await api<User>(path, { method: 'POST', body: JSON.stringify(authForm) })
       setUser(result)
       setAuth(null)
+      if (openBookingsAfterLogin) {
+        setActive(null)
+        setView('bookings')
+        setOpenBookingsAfterLogin(false)
+      }
       setMessage(`Welcome, ${result.name}.`)
       setAuthForm({ name: '', email: '', password: '' })
     } catch (error) {
@@ -331,6 +393,8 @@ function App() {
     } finally {
       setUser(null)
       setBookings([])
+      setPendingHolds([])
+      setHoldsError('')
       setHold(null)
       setSelected([])
       setView('discover')
@@ -369,7 +433,10 @@ function App() {
           <button
             className={view === 'bookings' ? 'nav-active' : ''}
             onClick={() => {
-              if (!user) setAuth('login')
+              if (!user) {
+                setOpenBookingsAfterLogin(true)
+                setAuth('login')
+              }
               else {
                 setActive(null)
                 setView('bookings')
@@ -388,7 +455,10 @@ function App() {
               </button>
             </>
           ) : (
-            <button className="sign-in" onClick={() => setAuth('login')}>
+            <button className="sign-in" onClick={() => {
+              setOpenBookingsAfterLogin(false)
+              setAuth('login')
+            }}>
               Sign in <span>↗</span>
             </button>
           )}
@@ -520,10 +590,12 @@ function App() {
 
           {booking ? (
             <section className="confirmation">
-              <div className="confirm-icon">✓</div>
-              <span className="eyebrow">YOU’RE ON THE LIST</span>
-              <h2>It’s a date.</h2>
-              <p>Your seats are confirmed for {booking.event.title}.</p>
+              <div className="confirm-icon">{booking.status === 'CANCELLED' ? '×' : '✓'}</div>
+              <span className="eyebrow">{booking.status === 'CANCELLED' ? 'BOOKING CANCELLED' : 'YOU’RE ON THE LIST'}</span>
+              <h2>{booking.status === 'CANCELLED' ? 'Reservation cancelled.' : 'It’s a date.'}</h2>
+              <p>{booking.status === 'CANCELLED'
+                ? `Your seats for ${booking.event.title} have been released.`
+                : `Your seats are confirmed for ${booking.event.title}.`}</p>
               <div className="receipt">
                 <div>
                   <span>BOOKING REFERENCE</span>
@@ -548,6 +620,15 @@ function App() {
               >
                 View my bookings <span>↗</span>
               </button>
+              {booking.status === 'CONFIRMED' && (
+                <button
+                  className="release-button"
+                  disabled={cancellingId !== null}
+                  onClick={() => cancelBooking(booking.id)}
+                >
+                  {cancellingId === booking.id ? 'Cancelling…' : 'Cancel booking'}
+                </button>
+              )}
             </section>
           ) : (
             <div className="seat-layout">
@@ -762,8 +843,36 @@ function App() {
                 </article>
               ))}
             </div>
-          ) : (
+          ) : pendingHolds.length === 0 && !holdsError ? (
             <div className="empty">No bookings yet. Find a show that feels like you.</div>
+          ) : null}
+          {holdsError && <div className="error-state" role="alert">Could not load held seats: {holdsError}</div>}
+          {pendingHolds.length > 0 && (
+            <section>
+              <h3>Seats on hold</h3>
+              <div className="booking-list">
+                {pendingHolds.map(item => (
+                  <article key={item.id} className="booking-row hold-row">
+                    <div className="booking-check">◷</div>
+                    <div>
+                      <h3>{item.event.title}</h3>
+                      <p>Hold expires {dateLabel(item.expires_at)}</p>
+                    </div>
+                    <div><span>SEATS</span><b>{item.seats.join(', ')}</b></div>
+                    <div className="booking-actions">
+                      <span className="confirmed-tag">HELD</span>
+                      <button
+                        className="cancel-booking-button"
+                        disabled={releasingId !== null}
+                        onClick={() => releasePendingHold(item.id)}
+                      >
+                        {releasingId === item.id ? 'Releasing…' : 'Release seats'}
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>
           )}
         </main>
       )}
@@ -777,9 +886,15 @@ function App() {
       </footer>
 
       {auth && (
-        <div className="modal-backdrop" onClick={() => setAuth(null)}>
+        <div className="modal-backdrop" onClick={() => {
+          setAuth(null)
+          setOpenBookingsAfterLogin(false)
+        }}>
           <section className="auth-modal" onClick={e => e.stopPropagation()}>
-            <button className="modal-close" onClick={() => setAuth(null)}>
+            <button className="modal-close" onClick={() => {
+              setAuth(null)
+              setOpenBookingsAfterLogin(false)
+            }}>
               ×
             </button>
             <span className="eyebrow">SEATFLOW ACCOUNT</span>

@@ -102,7 +102,11 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Set `VITE_API_URL` if the API runs on a different origin.
+Open `http://127.0.0.1:5174`. The Vite development server forwards `/api` requests to the backend at `http://127.0.0.1:8001`.
+
+For the repaired local SQLite database, start the backend from the project root with `./backend/start-local.ps1`. This uses `backend/db-seatflow-local.sqlite3`. For PostgreSQL, use the configured database and run `python manage.py runserver 127.0.0.1:8001` from `backend`.
+
+DevSphere uses frontend port 5173 and backend port 8000. SeatFlow uses frontend port 5174 and backend port 8001. If the API is hosted elsewhere, set `VITE_API_URL` to its full API base URL before starting or building the frontend.
 
 ## Verified Test Results
 

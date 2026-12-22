@@ -1,5 +1,5 @@
 from decimal import Decimal
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
@@ -14,7 +14,6 @@ class Command(BaseCommand):
     help = "Create reproducible local demo venues, seats, events, and inventory."
 
     def handle(self, *args, **options):
-        now = timezone.now()
         plans = [
             ("The Meridian Hall", "meridian-hall", "12 Marine Drive, Mumbai", [("Platinum", 5), ("Balcony", 4)]),
             ("Cedar Live Arena", "cedar-live", "44 Residency Road, Bengaluru", [("Gold", 4), ("General", 5)]),
@@ -50,19 +49,20 @@ class Command(BaseCommand):
                         )
 
         event_plans = [
-            ("Jazz Under the Stars", "meridian-hall", 3),
-            ("The City Lights Tour", "meridian-hall", 12),
-            ("Cedar Sessions: Live", "cedar-live", 7),
+            ("Jazz Under the Stars", "meridian-hall", 19),
+            ("The City Lights Tour", "meridian-hall", 28),
+            ("Cedar Sessions: Live", "cedar-live", 23),
         ]
-        for title, slug, days in event_plans:
+        for title, slug, day in event_plans:
             venue = Venue.objects.get(slug=slug)
+            start = timezone.make_aware(datetime(2030, 12, day, 16, 0))
             event, _ = Event.objects.update_or_create(
                 venue=venue,
                 title=title,
                 defaults={
                     "description": "An evening of live music and local artists.",
-                    "start_time": now + timedelta(days=days),
-                    "end_time": now + timedelta(days=days, hours=3),
+                    "start_time": start,
+                    "end_time": start + timedelta(hours=3),
                     "booking_status": Event.BookingStatus.OPEN,
                 },
             )

@@ -171,10 +171,28 @@ def service_response(fn):
         return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
 
 
-@api_view(["POST"])
+@api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 @throttle_classes([HoldRateThrottle])
 def hold(request):
+    if request.method == "GET":
+        holds = (
+            Hold.objects.filter(user=request.user, status=Hold.Status.ACTIVE, expires_at__gt=timezone.now())
+            .select_related("event__venue")
+            .prefetch_related("claims__event_seat__seat")
+            .order_by("-created_at")
+        )
+        return Response([
+            {
+                "id": item.pk,
+                "expires_at": item.expires_at,
+                "event": event_data(item.event),
+                "seats": [claim.event_seat.seat.display_label for claim in item.claims.all()
+                          if claim.released_at is None],
+            }
+            for item in holds
+        ])
+
     def run():
         result = create_hold(
             user=request.user,

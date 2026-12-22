@@ -156,6 +156,26 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(Hold.objects.get(pk=hold_data["hold_id"]).status, Hold.Status.CANCELLED)
         self.assertEqual(SeatClaim.objects.filter(released_at__isnull=True).count(), 0)
 
+    def test_my_holds_and_bookings_follow_reservation_lifecycle(self):
+        held = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
+        client = APIClient()
+        client.force_authenticate(self.user)
+        holds = client.get("/api/holds/").json()
+        self.assertEqual([item["id"] for item in holds], [held["hold_id"]])
+        self.assertEqual(holds[0]["seats"], ["A1"])
+        self.assertEqual(client.get("/api/bookings/").json(), [])
+
+        confirmed = client.post(
+            f"/api/holds/{held['hold_id']}/confirm/",
+            {"hold_token": held["hold_token"]}, format="json",
+        )
+        self.assertEqual(confirmed.status_code, 201)
+        self.assertEqual(client.get("/api/holds/").json(), [])
+        bookings = client.get("/api/bookings/").json()
+        self.assertEqual(bookings[0]["id"], confirmed.json()["id"])
+        self.assertEqual(bookings[0]["seats"], ["A1"])
+
     def test_partial_unique_constraint_blocks_second_live_claim(self):
         hold1 = Hold.objects.create(
             user=self.user,
