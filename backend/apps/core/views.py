@@ -193,7 +193,9 @@ def seat_map(request, event_id):
     zones = []
     for zone in event.venue.zones.prefetch_related("seats").all():
         seats = []
-        for seat in zone.seats.filter(is_active=True):
+        for seat in zone.seats.all():
+            if not seat.is_active:
+                continue
             es = inventory_by_seat.get(seat.id)
             if es is None:
                 continue
@@ -314,7 +316,7 @@ def booking_data(booking):
         "event": event_data(booking.event),
         "seats": [
             x.event_seat.seat.display_label
-            for x in booking.booking_seats.select_related("event_seat__seat").all()
+            for x in booking.booking_seats.all()
         ],
     }
 

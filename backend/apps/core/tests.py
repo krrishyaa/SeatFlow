@@ -297,6 +297,25 @@ class ReservationServiceTests(TestCase):
         seats = client.get(f"/api/events/{self.event.pk}/seats/").json()["zones"][0]["seats"]
         self.assertNotIn(unlisted.pk, [seat["id"] for seat in seats])
 
+    def test_seat_map_and_my_bookings_avoid_n_plus_one_queries(self):
+        for i in range(4):
+            zone = VenueZone.objects.create(venue=self.venue, name=f"Extra {i}", display_order=i + 1)
+            seat = Seat.objects.create(
+                zone=zone, row_label="X", seat_number=1, display_label=f"X{i}", grid_row=1, grid_column=1
+            )
+            EventSeat.objects.create(event=self.event, seat=seat, price=Decimal("200.00"))
+            held = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[seat.pk])
+            confirm_booking(user=self.user, hold_id=held["hold_id"], token=held["hold_token"])
+
+        client = APIClient()
+        client.force_authenticate(self.user)
+        with self.assertNumQueries(5):
+            self.assertEqual(client.get(f"/api/events/{self.event.pk}/seats/").status_code, 200)
+        with self.assertNumQueries(4):
+            resp = client.get("/api/bookings/")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(len(resp.json()), 4)
+
     def test_unauthorized_endpoints_return_401(self):
         client = APIClient()
         self.assertEqual(client.get("/api/bookings/").status_code, 401)
