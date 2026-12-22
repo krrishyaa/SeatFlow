@@ -4,7 +4,7 @@ import secrets
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -48,7 +48,14 @@ def create_hold(*, user, event_id, seat_ids):
         for _attempt in range(3):
             try:
                 with transaction.atomic():
-                    # Strict lock order: EventSeats sorted by id FIRST, then Hold.
+                    # Global lock order: advisory(user, event) -> EventSeats by id -> Hold by id -> Booking.
+                    # Serializes concurrent holds from the same user on disjoint seats of the same event.
+                    if connection.vendor == "postgresql":
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                                [f"seatflow:hold:{user.pk}:{event_id}"],
+                            )
                     if lock_event_seat_ids is None:
                         locked_rows = list(
                             EventSeat.objects.select_for_update()
@@ -144,6 +151,20 @@ def create_hold(*, user, event_id, seat_ids):
                             "At least one selected seat was just taken. Please pick another seat.",
                             "conflict",
                             status_code=409,
+                        )
+
+                    active_held_count = SeatClaim.objects.filter(
+                        hold__user=user,
+                        hold__event_id=event_id,
+                        hold__status=Hold.Status.ACTIVE,
+                        hold__expires_at__gt=now,
+                        released_at__isnull=True,
+                    ).count()
+                    if active_held_count + len(ids) > max_seats:
+                        raise ReservationError(
+                            f"You can hold at most {max_seats} active seats per event.",
+                            "too_many_seats",
+                            status_code=400,
                         )
 
                     hold = Hold.objects.create(

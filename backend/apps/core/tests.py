@@ -96,6 +96,22 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertEqual(Hold.objects.count(), 0)
 
+    def test_active_hold_cap_across_multiple_holds(self):
+        first = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[s.pk for s in self.seats[:4]])
+        with self.assertRaises(ReservationError) as ctx:
+            create_hold(user=self.user, event_id=self.event.pk, seat_ids=[s.pk for s in self.seats[4:7]])
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.code, "too_many_seats")
+
+        create_hold(user=self.user, event_id=self.event.pk, seat_ids=[s.pk for s in self.seats[4:6]])
+        with self.assertRaises(ReservationError) as ctx2:
+            create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[6].pk])
+        self.assertEqual(ctx2.exception.status_code, 400)
+
+        # Expired hold owned by the same user no longer counts toward the cap.
+        Hold.objects.filter(pk=first["hold_id"]).update(expires_at=timezone.now() - timedelta(seconds=1))
+        create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[6].pk, self.seats[7].pk])
+
     def test_multiseat_conflict_does_not_partially_hold(self):
         create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
         with self.assertRaises(ReservationError) as ctx:
