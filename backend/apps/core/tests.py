@@ -261,6 +261,19 @@ class ReservationServiceTests(TestCase):
             self.assertNotIn("user", seat)
             self.assertNotIn("email", seat)
 
+    def test_seat_map_omits_seats_without_event_inventory(self):
+        unlisted = Seat.objects.create(
+            zone=self.zone,
+            row_label="Z",
+            seat_number=99,
+            display_label="Z99",
+            grid_row=5,
+            grid_column=1,
+        )
+        client = APIClient()
+        seats = client.get(f"/api/events/{self.event.pk}/seats/").json()["zones"][0]["seats"]
+        self.assertNotIn(unlisted.pk, [seat["id"] for seat in seats])
+
     def test_unauthorized_endpoints_return_401(self):
         client = APIClient()
         self.assertEqual(client.get("/api/bookings/").status_code, 401)

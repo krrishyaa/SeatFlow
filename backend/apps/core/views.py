@@ -195,7 +195,9 @@ def seat_map(request, event_id):
         seats = []
         for seat in zone.seats.filter(is_active=True):
             es = inventory_by_seat.get(seat.id)
-            state = "AVAILABLE" if es is None else claim_status_by_event_seat.get(es.id, "AVAILABLE")
+            if es is None:
+                continue
+            state = claim_status_by_event_seat.get(es.id, "AVAILABLE")
             seats.append(
                 {
                     "id": seat.id,
@@ -205,7 +207,7 @@ def seat_map(request, event_id):
                     "grid_row": seat.grid_row,
                     "grid_column": seat.grid_column,
                     "type": seat.seat_type,
-                    "price": str(es.price) if es else "0.00",
+                    "price": str(es.price),
                     "status": state,
                 }
             )
