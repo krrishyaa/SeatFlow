@@ -355,6 +355,12 @@ def cancel_booking(*, user, booking_id):
             return booking, False
 
         now = timezone.now()
+        if booking.event.start_time <= now:
+            raise ReservationError(
+                "A booking cannot be cancelled after the event has started.",
+                "event_started",
+                status_code=409,
+            )
         booking.status = Booking.Status.CANCELLED
         booking.save(update_fields=["status"])
         hold.status = Hold.Status.CANCELLED

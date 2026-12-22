@@ -349,6 +349,24 @@ class ReservationServiceTests(TestCase):
         self.assertEqual(new_booking.status, Booking.Status.CONFIRMED)
         self.assertEqual(new_booking.booking_seats.count(), 1)
 
+    def test_cancel_booking_for_started_or_past_event_returns_409(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        booking, _ = confirm_booking(
+            user=self.user, hold_id=hold_data["hold_id"], token=hold_data["hold_token"]
+        )
+        Event.objects.filter(pk=self.event.pk).update(
+            start_time=timezone.now() - timedelta(minutes=5),
+            end_time=timezone.now() + timedelta(hours=1),
+        )
+        client = APIClient()
+        client.force_authenticate(self.user)
+        resp = client.post(f"/api/bookings/{booking.pk}/cancel/")
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["code"], "event_started")
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, Booking.Status.CONFIRMED)
+        self.assertEqual(SeatClaim.objects.filter(hold_id=hold_data["hold_id"], released_at__isnull=True).count(), 1)
+
     def test_reusing_idempotency_key_across_holds_returns_409(self):
         hold1 = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
         confirm_booking(
