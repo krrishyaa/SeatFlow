@@ -1,0 +1,245 @@
+import hashlib
+import hmac
+import secrets
+from datetime import timedelta
+
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from .models import Booking, BookingSeat, Event, EventSeat, Hold, SeatClaim
+
+
+class ReservationError(Exception):
+    def __init__(self, message, code="conflict", status_code=409):
+        self.code = code
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def digest_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_hold(*, user, event_id, seat_ids):
+    if not isinstance(seat_ids, (list, tuple)):
+        raise ReservationError("seat_ids must be a list of seat IDs.", "invalid_seats", status_code=400)
+    parsed = [int(value) for value in seat_ids]
+    ids = sorted(set(parsed))
+    if not ids or len(ids) != len(parsed):
+        raise ReservationError("Choose one or more distinct seats.", "invalid_seats", status_code=400)
+    max_seats = getattr(settings, "MAX_SEATS_PER_HOLD", 6)
+    if len(ids) > max_seats:
+        raise ReservationError(f"You can hold at most {max_seats} seats at a time.", "too_many_seats", status_code=400)
+
+    token = secrets.token_urlsafe(32)
+    now = timezone.now()
+    expiry = now + timedelta(seconds=settings.SEAT_HOLD_SECONDS)
+
+    try:
+        with transaction.atomic():
+            # Strict lock order: EventSeats sorted by id FIRST, then Hold.
+            rows = list(
+                EventSeat.objects.select_for_update()
+                .filter(event_id=event_id, seat_id__in=ids)
+                .select_related("seat__zone")
+                .order_by("id")
+            )
+            if len(rows) != len(ids):
+                raise ReservationError(
+                    "One or more seats do not belong to this event.",
+                    "invalid_seats",
+                    status_code=400,
+                )
+
+            event = Event.objects.filter(pk=event_id).first()
+            if not event or event.booking_status != Event.BookingStatus.OPEN or event.start_time <= now:
+                raise ReservationError(
+                    "This event is not accepting reservations.",
+                    "event_closed",
+                    status_code=409,
+                )
+
+            for row in rows:
+                if row.seat.zone.venue_id != event.venue_id or not row.seat.is_active:
+                    raise ReservationError(
+                        "One or more seats are not bookable.",
+                        "invalid_seats",
+                        status_code=400,
+                    )
+
+            event_seat_ids = [row.id for row in rows]
+            live_claims = list(
+                SeatClaim.objects.filter(event_seat_id__in=event_seat_ids, released_at__isnull=True)
+                .select_related("hold")
+                .order_by("hold_id", "id")
+            )
+
+            # Release expired unconfirmed holds' claims.
+            expired_hold_ids = sorted(
+                {
+                    claim.hold_id
+                    for claim in live_claims
+                    if claim.hold.status == Hold.Status.ACTIVE and claim.hold.expires_at <= now
+                }
+            )
+            if expired_hold_ids:
+                locked_expired = list(
+                    Hold.objects.select_for_update()
+                    .filter(id__in=expired_hold_ids, status=Hold.Status.ACTIVE, expires_at__lte=now)
+                    .order_by("id")
+                )
+                locked_expired_ids = [h.id for h in locked_expired]
+                if locked_expired_ids:
+                    SeatClaim.objects.filter(
+                        event_seat_id__in=event_seat_ids,
+                        hold_id__in=locked_expired_ids,
+                        released_at__isnull=True,
+                    ).update(released_at=now)
+                    Hold.objects.filter(id__in=locked_expired_ids).update(
+                        status=Hold.Status.EXPIRED,
+                        updated_at=now,
+                    )
+
+            remaining_live = SeatClaim.objects.filter(
+                event_seat_id__in=event_seat_ids,
+                released_at__isnull=True,
+            ).exists()
+            if remaining_live:
+                raise ReservationError(
+                    "At least one selected seat was just taken. Please pick another seat.",
+                    "conflict",
+                    status_code=409,
+                )
+
+            hold = Hold.objects.create(
+                user=user,
+                event=event,
+                token_digest=digest_token(token),
+                expires_at=expiry,
+                status=Hold.Status.ACTIVE,
+            )
+            SeatClaim.objects.bulk_create([SeatClaim(event_seat=row, hold=hold) for row in rows])
+    except IntegrityError as exc:
+        raise ReservationError(
+            "At least one selected seat was just taken. Please pick another seat.",
+            "conflict",
+            status_code=409,
+        ) from exc
+
+    return {
+        "hold_id": hold.pk,
+        "hold_token": token,
+        "expires_at": expiry,
+        "seat_ids": ids,
+        "status": hold.status,
+    }
+
+
+def release_hold(*, user, hold_id):
+    hold_ref = Hold.objects.filter(pk=hold_id, user=user).first()
+    if not hold_ref:
+        raise ReservationError("Hold not found.", "not_found", status_code=404)
+
+    event_seat_ids = sorted(
+        set(SeatClaim.objects.filter(hold_id=hold_ref.pk).values_list("event_seat_id", flat=True))
+    )
+
+    with transaction.atomic():
+        # Strict lock order: EventSeats sorted by id FIRST, then Hold.
+        if event_seat_ids:
+            list(EventSeat.objects.select_for_update().filter(id__in=event_seat_ids).order_by("id"))
+        hold = Hold.objects.select_for_update().filter(pk=hold_id, user=user).first()
+        if not hold:
+            raise ReservationError("Hold not found.", "not_found", status_code=404)
+        if hold.status == Hold.Status.CONFIRMED:
+            raise ReservationError("A confirmed booking cannot be released.", "already_confirmed", status_code=409)
+
+        now = timezone.now()
+        released = SeatClaim.objects.filter(hold=hold, released_at__isnull=True).update(released_at=now)
+        if hold.status == Hold.Status.ACTIVE:
+            hold.status = Hold.Status.EXPIRED if hold.expires_at <= now else Hold.Status.CANCELLED
+            hold.save(update_fields=["status", "updated_at"])
+
+    return released
+
+
+def confirm_booking(*, user, hold_id, token, idempotency_key=""):
+    if idempotency_key and len(idempotency_key) > 128:
+        raise ReservationError("Invalid Idempotency-Key.", "invalid_idempotency_key", status_code=400)
+
+    # 1. Find the hold for this user and note its seats (404 reveals nothing about other users).
+    hold_ref = Hold.objects.filter(pk=hold_id, user=user).first()
+    if not hold_ref:
+        raise ReservationError("Hold not found.", "not_found", status_code=404)
+
+    event_seat_ids = sorted(
+        set(SeatClaim.objects.filter(hold_id=hold_ref.pk).values_list("event_seat_id", flat=True))
+    )
+
+    outcome_error = None
+    booking = None
+    created = False
+
+    with transaction.atomic():
+        # 2. Strict lock order: EventSeats sorted by id FIRST, then Hold.
+        locked_seats = list(
+            EventSeat.objects.select_for_update()
+            .filter(id__in=event_seat_ids)
+            .order_by("id")
+        )
+        hold = Hold.objects.select_for_update().select_related("event").filter(pk=hold_id, user=user).first()
+        if not hold:
+            outcome_error = ReservationError("Hold not found.", "not_found", status_code=404)
+        # 3. Constant-time token digest comparison.
+        elif not token or not hmac.compare_digest(hold.token_digest, digest_token(token)):
+            outcome_error = ReservationError("Invalid hold token.", "invalid_token", status_code=400)
+        # 4. Safe retry: if already confirmed, return the existing booking.
+        elif hold.status == Hold.Status.CONFIRMED:
+            booking = Booking.objects.get(hold=hold)
+            created = False
+        else:
+            # 5. Reject if cancelled or expired, using server time taken AFTER locks.
+            now = timezone.now()
+            if hold.status == Hold.Status.CANCELLED:
+                outcome_error = ReservationError(
+                    "This hold was cancelled.",
+                    "hold_cancelled",
+                    status_code=409,
+                )
+            elif hold.status == Hold.Status.EXPIRED or hold.expires_at <= now:
+                if hold.status == Hold.Status.ACTIVE:
+                    SeatClaim.objects.filter(hold=hold, released_at__isnull=True).update(released_at=now)
+                    hold.status = Hold.Status.EXPIRED
+                    hold.save(update_fields=["status", "updated_at"])
+                outcome_error = ReservationError(
+                    "Your hold has expired. Please select seats again.",
+                    "hold_expired",
+                    status_code=410,
+                )
+            elif hold.event.booking_status != Event.BookingStatus.OPEN or hold.event.start_time <= now:
+                outcome_error = ReservationError(
+                    "This event is not accepting reservations.",
+                    "event_closed",
+                    status_code=409,
+                )
+            else:
+                # 6. Create booking and mark hold confirmed; claims stay unreleased.
+                booking = Booking.objects.create(
+                    user=user,
+                    event=hold.event,
+                    hold=hold,
+                    booking_reference=secrets.token_hex(5).upper(),
+                    idempotency_key=idempotency_key,
+                    confirmed_at=now,
+                )
+                BookingSeat.objects.bulk_create(
+                    [BookingSeat(booking=booking, event_seat=row, price_at_booking=row.price) for row in locked_seats]
+                )
+                hold.status = Hold.Status.CONFIRMED
+                hold.save(update_fields=["status", "updated_at"])
+                created = True
+
+    if outcome_error is not None:
+        raise outcome_error
+    return booking, created

@@ -1,0 +1,230 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import App from './App'
+
+const event = {
+  id: 7,
+  title: 'Jazz Under the Stars',
+  description: '',
+  start_time: '2027-01-15T19:00:00Z',
+  end_time: '2027-01-15T22:00:00Z',
+  booking_status: 'OPEN',
+  venue: { id: 2, name: 'Meridian Hall', address: 'Mumbai', timezone: 'Asia/Kolkata' },
+}
+
+const makeMap = (statusA1 = 'AVAILABLE') => ({
+  event,
+  zones: [
+    {
+      id: 1,
+      name: 'Platinum',
+      description: 'Front rows',
+      seats: [
+        {
+          id: 11,
+          label: 'A1',
+          row: 'A',
+          number: 1,
+          grid_row: 1,
+          grid_column: 1,
+          type: 'PREMIUM',
+          status: statusA1,
+        },
+      ],
+    },
+    {
+      id: 2,
+      name: 'Balcony',
+      description: 'Upper level',
+      seats: [
+        {
+          id: 22,
+          label: 'B1',
+          row: 'B',
+          number: 1,
+          grid_row: 1,
+          grid_column: 1,
+          type: 'STANDARD',
+          status: 'AVAILABLE',
+        },
+      ],
+    },
+  ],
+})
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+describe('SeatFlow', () => {
+  beforeEach(() => {
+    document.cookie = ''
+    vi.stubGlobal('scrollTo', vi.fn())
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('shows upcoming events fetched from the API', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/auth/me/')) return json({ detail: 'Unauthorized' }, 401)
+        if (url.pathname.endsWith('/events/')) return json([event])
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    expect(await screen.findByText('Jazz Under the Stars')).toBeInTheDocument()
+    expect(screen.getByText(/Mumbai/)).toBeInTheDocument()
+  })
+
+  it('loads the event seat map, switches zones, and prompts sign-in when holding', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) return json({ detail: 'Unauthorized' }, 401)
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) return json(makeMap())
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /Find your seats/i }))
+    expect(await screen.findByRole('button', { name: 'A1, available' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Balcony/ }))
+    expect(await screen.findByRole('button', { name: 'B1, available' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'B1, available' }))
+    expect(screen.getByText('B1')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Hold 1 seat/i }))
+    expect(await screen.findByRole('heading', { name: 'Welcome back.' })).toBeInTheDocument()
+  })
+
+  it('shows conflict message and refreshes the map on 409', async () => {
+    let seatMapCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) {
+          return json({ id: 1, email: 'user@example.test', name: 'Test User' })
+        }
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) {
+          seatMapCalls += 1
+          return json(makeMap(seatMapCalls >= 2 ? 'HELD' : 'AVAILABLE'))
+        }
+        if (url.pathname.endsWith('/holds/') && init?.method === 'POST') {
+          return json({ detail: 'Conflict', code: 'conflict' }, 409)
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /Find your seats/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'A1, available' }))
+    fireEvent.click(screen.getByRole('button', { name: /Hold 1 seat/i }))
+
+    expect(
+      await screen.findByText(/That seat was just taken by someone else/i)
+    ).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'A1, held' })).toBeDisabled()
+    })
+  })
+
+  it('runs the hold countdown from server expires_at and disables confirm while submitting', async () => {
+    let resolveConfirm!: (value: Response) => void
+    const confirmPromise = new Promise<Response>(resolve => {
+      resolveConfirm = resolve
+    })
+    const bookingResponse = {
+      id: 'bk-1',
+      reference: 'ABCDE12345',
+      status: 'CONFIRMED',
+      created_at: '2026-12-22T12:00:00Z',
+      seats: ['A1'],
+      event,
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) return json({ detail: 'Unauthorized' }, 401)
+        if (url.pathname.endsWith('/auth/login/') && init?.method === 'POST') {
+          return json({ id: 1, email: 'demo@seatflow.local', name: 'Demo Guest' })
+        }
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) return json(makeMap())
+        if (url.pathname.endsWith('/holds/') && init?.method === 'POST') {
+          const expiresAt = new Date(Date.now() + 120_000).toISOString()
+          return json({ hold_id: 42, hold_token: 'tok-xyz', expires_at: expiresAt, seat_ids: [11] }, 201)
+        }
+        if (url.pathname.endsWith('/holds/42/confirm/') && init?.method === 'POST') {
+          return confirmPromise
+        }
+        if (url.pathname.endsWith('/bookings/')) {
+          return json([bookingResponse])
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+
+    // Sign in
+    fireEvent.click(await screen.findByRole('button', { name: /Sign in/i }))
+    fireEvent.change(screen.getByLabelText(/Email address/i), { target: { value: 'demo@seatflow.local' } })
+    fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'demo-password-123' } })
+    const modalButtons = screen.getAllByRole('button', { name: /Sign in/i })
+    fireEvent.click(modalButtons[modalButtons.length - 1])
+    expect(await screen.findByText('Demo Guest')).toBeInTheDocument()
+
+    // Select & hold seat
+    fireEvent.click(screen.getByRole('button', { name: /Find your seats/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'A1, available' }))
+    fireEvent.click(screen.getByRole('button', { name: /Hold 1 seat/i }))
+
+    // Countdown should appear near 02:00 / 01:59
+    const timer = await screen.findByTestId('countdown-timer')
+    expect(timer.textContent).toMatch(/0(1:5\d|2:00)/)
+
+    // Confirm disables button while in progress
+    const confirmBtn = screen.getByRole('button', { name: /Confirm reservation/i })
+    fireEvent.click(confirmBtn)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Confirming…/i })).toBeDisabled()
+    })
+
+    // Resolve confirm -> receipt -> booking history
+    resolveConfirm(json(bookingResponse, 201))
+    expect(await screen.findByText('ABCDE12345')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /View my bookings/i }))
+    expect(await screen.findByRole('heading', { name: /My bookings/i })).toBeInTheDocument()
+    expect(await screen.findByText('ABCDE12345')).toBeInTheDocument()
+  })
+})

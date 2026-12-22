@@ -1,0 +1,205 @@
+from datetime import timedelta
+from decimal import Decimal
+
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from .models import Booking, Event, EventSeat, Hold, Seat, SeatClaim, Venue, VenueZone
+from .services import ReservationError, confirm_booking, create_hold, release_hold
+
+User = get_user_model()
+
+
+class ReservationServiceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="one@example.test", email="one@example.test", password="test-password-123"
+        )
+        self.other = User.objects.create_user(
+            username="two@example.test", email="two@example.test", password="test-password-123"
+        )
+        self.venue = Venue.objects.create(name="Hall", slug="hall", address="Somewhere")
+        self.zone = VenueZone.objects.create(venue=self.venue, name="Floor")
+        self.seats = [
+            Seat.objects.create(
+                zone=self.zone,
+                row_label="A",
+                seat_number=i,
+                display_label=f"A{i}",
+                grid_row=1,
+                grid_column=i,
+            )
+            for i in range(1, 9)
+        ]
+        self.event = Event.objects.create(
+            venue=self.venue,
+            title="Show",
+            start_time=timezone.now() + timedelta(days=2),
+            end_time=timezone.now() + timedelta(days=2, hours=2),
+        )
+        self.inventory = [
+            EventSeat.objects.create(event=self.event, seat=seat, price=Decimal("500.00"))
+            for seat in self.seats
+        ]
+
+    @override_settings(SEAT_HOLD_SECONDS=300)
+    def test_multi_seat_hold_and_atomic_confirm_and_idempotent_retry(self):
+        hold_data = create_hold(
+            user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk, self.seats[1].pk]
+        )
+        hold = Hold.objects.get(pk=hold_data["hold_id"])
+        self.assertEqual(hold.status, Hold.Status.ACTIVE)
+        self.assertNotEqual(hold.token_digest, hold_data["hold_token"])
+        self.assertEqual(SeatClaim.objects.filter(hold=hold, released_at__isnull=True).count(), 2)
+
+        booking, created = confirm_booking(
+            user=self.user,
+            hold_id=hold.pk,
+            token=hold_data["hold_token"],
+            idempotency_key="confirm-one",
+        )
+        self.assertTrue(created)
+        self.assertEqual(booking.booking_seats.count(), 2)
+        self.assertEqual(Booking.objects.filter(hold=hold).count(), 1)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, Hold.Status.CONFIRMED)
+        # Claims remain unreleased after booking confirmation.
+        self.assertEqual(SeatClaim.objects.filter(hold=hold, released_at__isnull=True).count(), 2)
+
+        # Safe retry returns the exact same booking.
+        retry_booking, retry_created = confirm_booking(
+            user=self.user,
+            hold_id=hold.pk,
+            token=hold_data["hold_token"],
+            idempotency_key="confirm-one",
+        )
+        self.assertFalse(retry_created)
+        self.assertEqual(retry_booking.pk, booking.pk)
+        self.assertEqual(Booking.objects.count(), 1)
+
+        with self.assertRaises(ReservationError) as ctx:
+            create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_max_six_seats_per_hold(self):
+        with self.assertRaises(ReservationError) as ctx:
+            create_hold(user=self.user, event_id=self.event.pk, seat_ids=[s.pk for s in self.seats[:7]])
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(Hold.objects.count(), 0)
+
+    def test_multiseat_conflict_does_not_partially_hold(self):
+        create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
+        with self.assertRaises(ReservationError) as ctx:
+            create_hold(
+                user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk, self.seats[1].pk]
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(Hold.objects.filter(user=self.user).count(), 0)
+        self.assertEqual(SeatClaim.objects.filter(released_at__isnull=True).count(), 1)
+
+    def test_expired_hold_is_reclaimed(self):
+        old = create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        Hold.objects.filter(pk=old["hold_id"]).update(expires_at=timezone.now() - timedelta(seconds=1))
+        fresh = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        self.assertNotEqual(old["hold_token"], fresh["hold_token"])
+        self.assertEqual(Hold.objects.get(pk=old["hold_id"]).status, Hold.Status.EXPIRED)
+        live = SeatClaim.objects.filter(event_seat=self.inventory[0], released_at__isnull=True).get()
+        self.assertEqual(live.hold_id, fresh["hold_id"])
+
+    def test_confirm_after_expiry_or_wrong_token_rejected_with_no_booking(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        # Wrong token
+        with self.assertRaises(ReservationError) as ctx_tok:
+            confirm_booking(user=self.user, hold_id=hold_data["hold_id"], token="wrong-token")
+        self.assertEqual(ctx_tok.exception.status_code, 400)
+        self.assertEqual(Booking.objects.count(), 0)
+
+        # Expired hold
+        Hold.objects.filter(pk=hold_data["hold_id"]).update(expires_at=timezone.now() - timedelta(seconds=1))
+        client = APIClient()
+        client.force_authenticate(self.user)
+        resp = client.post(
+            f"/api/holds/{hold_data['hold_id']}/confirm/",
+            {"hold_token": hold_data["hold_token"]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 410)
+        self.assertEqual(Booking.objects.count(), 0)
+        self.assertEqual(Hold.objects.get(pk=hold_data["hold_id"]).status, Hold.Status.EXPIRED)
+        self.assertEqual(SeatClaim.objects.filter(hold_id=hold_data["hold_id"], released_at__isnull=True).count(), 0)
+
+    def test_another_user_cannot_confirm_or_release_hold_returns_404(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        other_client = APIClient()
+        other_client.force_authenticate(self.other)
+
+        resp_confirm = other_client.post(
+            f"/api/holds/{hold_data['hold_id']}/confirm/",
+            {"hold_token": hold_data["hold_token"]},
+            format="json",
+        )
+        self.assertEqual(resp_confirm.status_code, 404)
+
+        resp_delete = other_client.delete(f"/api/holds/{hold_data['hold_id']}/")
+        self.assertEqual(resp_delete.status_code, 404)
+        self.assertEqual(Booking.objects.count(), 0)
+
+    def test_hold_owner_can_release(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        client = APIClient()
+        client.force_authenticate(self.user)
+        released = client.delete(f"/api/holds/{hold_data['hold_id']}/")
+        self.assertEqual(released.status_code, 200)
+        self.assertEqual(Hold.objects.get(pk=hold_data["hold_id"]).status, Hold.Status.CANCELLED)
+        self.assertEqual(SeatClaim.objects.filter(released_at__isnull=True).count(), 0)
+
+    def test_partial_unique_constraint_blocks_second_live_claim(self):
+        hold1 = Hold.objects.create(
+            user=self.user,
+            event=self.event,
+            token_digest="a" * 64,
+            expires_at=timezone.now() + timedelta(minutes=5),
+        )
+        hold2 = Hold.objects.create(
+            user=self.other,
+            event=self.event,
+            token_digest="b" * 64,
+            expires_at=timezone.now() + timedelta(minutes=5),
+        )
+        SeatClaim.objects.create(event_seat=self.inventory[0], hold=hold1)
+        with self.assertRaises(IntegrityError):
+            SeatClaim.objects.create(event_seat=self.inventory[0], hold=hold2)
+
+    def test_api_discovery_and_seat_map_never_exposes_holder(self):
+        create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        client = APIClient()
+        self.assertEqual(client.get("/api/events/").status_code, 200)
+        data = client.get(f"/api/events/{self.event.pk}/seats/").json()
+        seats = data["zones"][0]["seats"]
+        self.assertEqual(len(seats), 8)
+        self.assertEqual(seats[0]["status"], "HELD")
+        self.assertEqual(seats[1]["status"], "AVAILABLE")
+        # Ensure holder identity is never leaked.
+        for seat in seats:
+            self.assertNotIn("held_by", seat)
+            self.assertNotIn("user", seat)
+            self.assertNotIn("email", seat)
+
+    def test_unauthorized_endpoints_return_401(self):
+        client = APIClient()
+        self.assertEqual(client.get("/api/bookings/").status_code, 401)
+        self.assertEqual(client.get("/api/auth/me/").status_code, 401)
+        self.assertEqual(
+            client.post("/api/holds/", {"event_id": self.event.pk, "seat_ids": [self.seats[0].pk]}, format="json").status_code,
+            401,
+        )
+
+    def test_release_after_confirm_returns_409(self):
+        hold_data = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        confirm_booking(user=self.user, hold_id=hold_data["hold_id"], token=hold_data["hold_token"])
+        with self.assertRaises(ReservationError) as ctx:
+            release_hold(user=self.user, hold_id=hold_data["hold_id"])
+        self.assertEqual(ctx.exception.status_code, 409)
