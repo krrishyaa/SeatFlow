@@ -146,6 +146,29 @@ class ReservationServiceTests(TestCase):
         reclaimed = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[1].pk])
         self.assertEqual(reclaimed["seat_ids"], [self.seats[1].pk])
 
+    def test_create_hold_reads_server_time_after_locking(self):
+        old = create_hold(user=self.other, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        t_after_lock = timezone.now() + timedelta(seconds=10)
+        Hold.objects.filter(pk=old["hold_id"]).update(expires_at=t_after_lock - timedelta(seconds=1))
+        calls = []
+        orig_sfu = EventSeat.objects.select_for_update
+
+        def tracked_sfu(*args, **kwargs):
+            calls.append("lock")
+            return orig_sfu(*args, **kwargs)
+
+        def tracked_now():
+            calls.append("now")
+            return t_after_lock
+
+        with (
+            patch.object(EventSeat.objects, "select_for_update", side_effect=tracked_sfu),
+            patch("apps.core.services.timezone.now", side_effect=tracked_now),
+        ):
+            fresh = create_hold(user=self.user, event_id=self.event.pk, seat_ids=[self.seats[0].pk])
+        self.assertEqual(calls[:2], ["lock", "now"])
+        self.assertEqual(fresh["expires_at"], t_after_lock + timedelta(seconds=300))
+
     def test_already_stuck_expired_hold_claim_is_reclaimed(self):
         stuck_hold = Hold.objects.create(
             user=self.other,

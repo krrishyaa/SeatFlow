@@ -40,9 +40,8 @@ def create_hold(*, user, event_id, seat_ids):
         raise ReservationError(f"You can hold at most {max_seats} seats at a time.", "too_many_seats", status_code=400)
 
     token = secrets.token_urlsafe(32)
-    now = timezone.now()
-    expiry = now + timedelta(seconds=settings.SEAT_HOLD_SECONDS)
     lock_event_seat_ids = None
+    expiry = None
 
     try:
         for _attempt in range(3):
@@ -79,6 +78,10 @@ def create_hold(*, user, event_id, seat_ids):
                             "invalid_seats",
                             status_code=400,
                         )
+
+                    # Read server time AFTER acquiring seat row locks so lock wait cannot shorten TTL or miss expiry.
+                    now = timezone.now()
+                    expiry = now + timedelta(seconds=settings.SEAT_HOLD_SECONDS)
 
                     event = Event.objects.filter(pk=event_id).first()
                     if not event or event.booking_status != Event.BookingStatus.OPEN or event.start_time <= now:
