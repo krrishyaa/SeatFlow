@@ -349,3 +349,47 @@ class AuthValidationTests(TestCase):
             format="json",
         )
         self.assertEqual(ok.status_code, 201)
+
+    def test_login_and_register_enforce_csrf_for_anonymous_clients(self):
+        User.objects.create_user(
+            username="csrfuser@example.test",
+            email="csrfuser@example.test",
+            password="Unique-Horse-Battery-99!",
+        )
+        client = APIClient(enforce_csrf_checks=True)
+        self.assertEqual(
+            client.post(
+                "/api/auth/login/",
+                {"email": "csrfuser@example.test", "password": "Unique-Horse-Battery-99!"},
+                format="json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/auth/register/",
+                {"name": "Csrf", "email": "newcsrf@example.test", "password": "Unique-Horse-Battery-99!"},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # With valid CSRF cookie + header, both endpoints succeed.
+        token = client.get("/api/csrf/").cookies["csrftoken"].value
+        reg = client.post(
+            "/api/auth/register/",
+            {"name": "Csrf", "email": "newcsrf@example.test", "password": "Unique-Horse-Battery-99!"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(reg.status_code, 201)
+        token = client.cookies["csrftoken"].value
+        client.post("/api/auth/logout/", HTTP_X_CSRFTOKEN=token)
+        token = client.get("/api/csrf/").cookies["csrftoken"].value
+        login_resp = client.post(
+            "/api/auth/login/",
+            {"email": "csrfuser@example.test", "password": "Unique-Horse-Battery-99!"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+        )
+        self.assertEqual(login_resp.status_code, 200)

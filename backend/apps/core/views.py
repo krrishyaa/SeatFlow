@@ -10,6 +10,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 
+from .auth import CookieSessionAuthentication
 from .models import Booking, Event, EventSeat, Hold, SeatClaim
 from .services import ReservationError, cancel_booking, confirm_booking, create_hold, release_hold
 
@@ -46,6 +47,7 @@ def health(request):
 @permission_classes([AllowAny])
 @throttle_classes([AuthRateThrottle])
 def register(request):
+    CookieSessionAuthentication().enforce_csrf(request)
     email = str(request.data.get("email", "")).strip().lower()
     password = str(request.data.get("password", ""))
     name = str(request.data.get("name", "")).strip()
@@ -75,6 +77,7 @@ def register(request):
 @permission_classes([AllowAny])
 @throttle_classes([AuthRateThrottle])
 def auth_login(request):
+    CookieSessionAuthentication().enforce_csrf(request)
     email = str(request.data.get("email", "")).strip().lower()
     user = authenticate(request, username=email, password=request.data.get("password", ""))
     if not user:
