@@ -1,5 +1,9 @@
 from datetime import timedelta
 from decimal import Decimal
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -460,3 +464,46 @@ class AuthValidationTests(TestCase):
             HTTP_X_CSRFTOKEN=token,
         )
         self.assertEqual(login_resp.status_code, 200)
+
+
+class ProductionSettingsTests(TestCase):
+    def _run_settings_check(self, extra_env, *args):
+        backend_dir = Path(__file__).resolve().parents[2]
+        env = {k: v for k, v in os.environ.items() if k not in ("DJANGO_DEBUG", "DJANGO_SECRET_KEY", "DJANGO_ALLOWED_HOSTS", "DJANGO_SECURE_SSL_REDIRECT", "DJANGO_SECURE_HSTS_SECONDS")}
+        env["DATABASE_URL"] = "sqlite:///:memory:"
+        env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, "manage.py", *(args or ("check",))],
+            cwd=backend_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_production_rejects_weak_secret_and_wildcard_host(self):
+        bad_secret = self._run_settings_check(
+            {"DJANGO_DEBUG": "false", "DJANGO_SECRET_KEY": "local-only-change-before-deploy", "DJANGO_ALLOWED_HOSTS": "example.com"}
+        )
+        self.assertNotEqual(bad_secret.returncode, 0)
+        self.assertIn("ImproperlyConfigured", bad_secret.stderr)
+
+        wildcard_host = self._run_settings_check(
+            {"DJANGO_DEBUG": "false", "DJANGO_SECRET_KEY": "x" * 60, "DJANGO_ALLOWED_HOSTS": "*"}
+        )
+        self.assertNotEqual(wildcard_host.returncode, 0)
+        self.assertIn("ImproperlyConfigured", wildcard_host.stderr)
+
+    def test_production_deploy_check_passes_with_strong_settings(self):
+        result = self._run_settings_check(
+            {
+                "DJANGO_DEBUG": "false",
+                "DJANGO_SECRET_KEY": "test-only-random-secret-key-0123456789abcdefghijklmnopqr",
+                "DJANGO_ALLOWED_HOSTS": "seatflow.example.com",
+                "DJANGO_SECURE_HSTS_PRELOAD": "true",
+            },
+            "check",
+            "--deploy",
+            "--fail-level",
+            "WARNING",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)

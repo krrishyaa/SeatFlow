@@ -29,8 +29,10 @@ jobs:
       DATABASE_URL: postgresql://seatflow:seatflow-ci-password@localhost:5432/SeatFlow
       DJANGO_SECRET_KEY: ci-only-secret-key-not-used-in-production-0123456789abcdef
       DJANGO_DEBUG: "false"
+      # Django test client uses HTTP; deploy check step below keeps SECURE_SSL_REDIRECT enabled.
+      DJANGO_SECURE_SSL_REDIRECT: "false"
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,testserver
-      CORS_ALLOWED_ORIGINS: http://localhost:5173
+      CORS_ALLOWED_ORIGINS: http://localhost:5174,http://127.0.0.1:5174
     defaults:
       run:
         working-directory: backend
