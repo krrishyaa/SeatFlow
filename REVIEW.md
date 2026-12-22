@@ -5,8 +5,8 @@
 **Environment:** Windows, Python 3.14 (`backend/.venv`), Django 6.1.4, DRF 3.18.3, PostgreSQL 18 (local, throwaway DBs only), Node v26.15.1, Vitest 5.1.2, Chrome/Chromium (`ms-playwright\chromium-1255`).
 **Application code changes made in Phases 1–3:** **None.** Only tests (`backend/apps/core/test_postgres_concurrency.py`, `frontend/src/App.test.tsx`, `e2e/booking.mjs`) and CI (`.github/workflows/ci.yml`) were added/updated.
 
-> [!IMPORTANT]
-> **Awaiting your approval before Phase 4.** No application bugs have been fixed yet. Review the findings below and reply with which issues to fix (or approve fixing all in severity order).
+> [!NOTE]
+> **Phase 4 complete on branch `fix/phase4-audit-remediation`.** All High, Medium, and Low findings (**SF-01**–**SF-19**), Info doc updates (**SF-20**–**SF-21**), and a cross-origin CORS preflight bug discovered during live E2E testing (**SF-22**) have been fixed one finding per commit with tests. See [HANDOFF.md](HANDOFF.md) for verification results, run instructions, and open caveats.
 
 ---
 
@@ -232,6 +232,38 @@
 
 ---
 
-## Stop & Confirm
+## Phase 4: Remediation Status
 
-Please review `REVIEW.md` and reply with approval (or any exclusions/product choices, especially **SF-14** on cancelling past events and **SF-11** on the per-user active hold cap). Once approved, I will execute **Phase 4**: fix one issue at a time in severity order with a regression test for each, rerun all tests and available scans, and write `HANDOFF.md`.
+| ID | Severity | Commit | Status |
+|---|---|---|---|
+| SF-01 | High | `94a3656` | **Fixed** (TDD red → green: switched to `SimpleRateThrottle`) |
+| SF-02 | High | `09706cf` | **Fixed** (TDD red → green: expanded sorted lock set releases all sibling claims, reclaims `expired` stuck claims, plus non-destructive migration `0003_release_stuck_expired_claims.py`; found **2 stuck claims** in local PostgreSQL `SeatFlow` DB — cleared once `migrate` runs on it) |
+| SF-03 | Medium | `8091b12` | **Fixed** (`validate_email`, max 150 chars, `validate_password`, password length 8–128) |
+| SF-04 | Medium | `7baeb48` | **Fixed** (`enforce_csrf` on anonymous `register` and `auth_login`) |
+| SF-05 | Medium | `582cdf8` | **Fixed** (savepoint `IntegrityError` handling returns `409 idempotency_key_reused`) |
+| SF-06 | Medium | `086ba02` | **Fixed** (JSON object check + strict `str` / positive `int` type checks) |
+| SF-07 | Medium | `650ecc2` | **Fixed** (fail-closed `DEBUG=false`, strong `SECRET_KEY` and no `*` host guard, HSTS/SSL/proxy headers, `conn_health_checks=True`, default port `5174`) |
+| SF-08 | Medium | `6121a43` | **Fixed** (`DRF_NUM_PROXIES=0`, optional `REDIS_URL`, split `holds_read` / `holds`, throttles on `confirm`/`release`/`cancel`) |
+| SF-09 | Medium | `e91b876` | **Fixed** (`IntegrityError` on `create_user` returns `409`) |
+| SF-10 | Medium | `4db0c39` | **Fixed** (`seed_demo` skips demo user when `DEBUG=false` unless opted in via `SEED_DEMO_USER=true` + `DEMO_USER_PASSWORD`) |
+| SF-11 | Medium | `42635db` | **Fixed** (PostgreSQL `pg_advisory_xact_lock` per `(user, event)` enforces 6 active held seats across all holds under concurrency) |
+| SF-12 | Medium | `b6d86ed` | **Fixed** (`seat_map` omits seats missing `EventSeat` inventory) |
+| SF-13 | Medium | `373c38c` | **Fixed** (`create_hold` reads server `timezone.now()` after locking `EventSeat` rows) |
+| SF-14 | Medium | `a9ef2f5` | **Fixed** (`cancel_booking` returns `409 event_started` when `event.start_time <= now`) |
+| SF-15 | Low | `3015234` | **Fixed** (one `Idempotency-Key` per hold; keeps hold on transient errors `0`/`5xx`/`429`) |
+| SF-16 | Low | `a943d08` | **Fixed** (`seat_map`: 5 queries for 5 zones; `my_bookings`: 4 queries for 4 bookings) |
+| SF-17 | Low | `3036cff` | **Fixed** (`event_seat_price_non_negative` constraint migration `0004`, `SeatClaim.clean()`, `booking_reference` retry loop) |
+| SF-18 | Low | `9b2ea30` | **Fixed** (`oxlint` 0 warnings, `event.venue.timezone`, `gridRow`/`gridColumn`, modal `role="dialog"` + Escape, brand `preventDefault()`, CSRF cookie reuse, login password `minLength` only on register) |
+| SF-19 | Low | `a5f8817` | **Fixed** (SHA-pinned GitHub Actions with dereferenced commit SHAs + `check --deploy --fail-level WARNING` gate) |
+| SF-20 | Info | `a8a5923` | **Documented** (`README.md` notes `max_workers=20` waves under PG default `max_connections=100`) |
+| SF-21 | Info | `a8a5923` | **Partially fixed** (updated `README.md`, `docs/API_DOCUMENTATION.md`, `docs/ARCHITECTURE.md`, `docs/DATABASE_SCHEMA.md`; kept `docs/MILESTONE_1_REPORT.md` as historical snapshot and left untracked empty `backend/apps/*` dirs / `__pycache__` untouched) |
+| SF-22 | **High** (found in Phase 4 cross-origin E2E) | `fd06efa` | **Fixed** (`idempotency-key` added to `CORS_ALLOW_HEADERS` in `backend/config/settings.py`; without it every cross-origin confirm preflight failed in browsers) |
+
+### Phase 4 Security Scan Results
+
+| Tool | Result |
+|---|---|
+| `semgrep` (`p/owasp-top-ten`, `p/django`, `p/typescript`, `SEMGREP_SEND_METRICS=off`, explicit targets `backend/apps backend/config frontend/src e2e`) | **0 findings** (`229` rules, `25` files, exit `0`) |
+| `gitleaks` (`gitleaks git --redact`, `23` commits) | **0 leaks** (exit `0`) after adding `.gitleaksignore` for 1 false positive: `62ef786ced6607dc7efe03caf5515831fcabcfb6:backend/apps/core/services.py:generic-api-key:167` (`def confirm_booking(..., idempotency_key=""):`) |
+| `pip-audit -r backend/requirements.txt` | **No known vulnerabilities found** (exit `0`) |
+| `npm audit --audit-level=high` (`frontend/`) | **0 vulnerabilities** (exit `0`) |
