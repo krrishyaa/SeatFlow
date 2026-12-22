@@ -364,4 +364,62 @@ describe('SeatFlow', () => {
     expect(screen.getByText(/Your hold expired\. Those seats are available again\./i)).toBeInTheDocument()
     expect(seatMapCalls).toBeGreaterThan(callsBeforeExpiry)
   })
+
+  it('keeps the hold and reuses Idempotency-Key when confirm fails transiently', async () => {
+    const keys: string[] = []
+    let attempt = 0
+    const bookingResponse = {
+      id: 'bk-retry',
+      reference: 'RETRY12345',
+      status: 'CONFIRMED',
+      created_at: '2026-12-22T12:00:00Z',
+      seats: ['A1'],
+      event,
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/csrf/')) {
+          document.cookie = 'csrftoken=csrf-token'
+          return json({ detail: 'CSRF cookie set' })
+        }
+        if (url.pathname.endsWith('/auth/me/')) {
+          return json({ id: 1, email: 'user@example.test', name: 'Test User' })
+        }
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/seats/')) return json(makeMap())
+        if (url.pathname.endsWith('/holds/') && init?.method === 'POST') {
+          return json(
+            { hold_id: 55, hold_token: 'tok-55', expires_at: new Date(Date.now() + 120_000).toISOString(), seat_ids: [11] },
+            201
+          )
+        }
+        if (url.pathname.endsWith('/holds/55/confirm/') && init?.method === 'POST') {
+          const hdrs = init.headers as Record<string, string>
+          keys.push(hdrs['Idempotency-Key'])
+          attempt += 1
+          if (attempt === 1) return json({ detail: 'Temporary outage' }, 503)
+          return json(bookingResponse, 201)
+        }
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /Find your seats/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'A1, available' }))
+    fireEvent.click(screen.getByRole('button', { name: /Hold 1 seat/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm reservation/i }))
+
+    expect(await screen.findByText('Temporary outage')).toBeInTheDocument()
+    // Hold stays active so the user can safely retry with the same token and key.
+    expect(screen.getByTestId('countdown-timer')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Confirm reservation/i }))
+    expect(await screen.findByText('RETRY12345')).toBeInTheDocument()
+    expect(keys.length).toBe(2)
+    expect(keys[0]).toBeTruthy()
+    expect(keys[1]).toBe(keys[0])
+  })
 })

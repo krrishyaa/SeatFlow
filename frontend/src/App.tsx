@@ -35,7 +35,7 @@ type Booking = {
   event: EventItem
 }
 type MapData = { event: EventItem; zones: Zone[] }
-type HoldState = { id: number; token: string; expiry: number; labels: string[] }
+type HoldState = { id: number; token: string; expiry: number; labels: string[]; idempotencyKey: string }
 type PendingHold = { id: number; expires_at: string; seats: string[]; event: EventItem }
 
 class ApiError extends Error {
@@ -264,7 +264,13 @@ function App() {
         map?.zones.flatMap(z => z.seats).filter(s => selected.includes(s.id)).map(s => s.label) ?? []
       const expiry = new Date(result.expires_at).getTime()
       setRemaining(Math.max(0, Math.ceil((expiry - Date.now()) / 1000)))
-      setHold({ id: result.hold_id, token: result.hold_token, expiry, labels })
+      setHold({
+        id: result.hold_id,
+        token: result.hold_token,
+        expiry,
+        labels,
+        idempotencyKey: crypto.randomUUID(),
+      })
       setMessage('Seats held for you. Confirm before the timer ends.')
       await refreshMap(active.id).catch(() => {})
     } catch (error) {
@@ -304,7 +310,7 @@ function App() {
     try {
       const result = await api<Booking>(`/holds/${hold.id}/confirm/`, {
         method: 'POST',
-        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        headers: { 'Idempotency-Key': hold.idempotencyKey },
         body: JSON.stringify({ hold_token: hold.token }),
       })
       setBooking(result)
@@ -322,8 +328,10 @@ function App() {
       } else {
         setMessage(err.message)
       }
-      setHold(null)
-      setSelected([])
+      if ([404, 409, 410].includes(err.status)) {
+        setHold(null)
+        setSelected([])
+      }
       if (active) await refreshMap(active.id).catch(() => {})
     } finally {
       setConfirmBusy(false)
