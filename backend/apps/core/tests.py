@@ -2,6 +2,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.db import IntegrityError
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -259,3 +260,34 @@ class ReservationServiceTests(TestCase):
         self.assertTrue(created)
         self.assertEqual(new_booking.status, Booking.Status.CONFIRMED)
         self.assertEqual(new_booking.booking_seats.count(), 1)
+
+
+class ThrottleTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            username="throttle@example.test", email="throttle@example.test", password="test-password-123"
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_auth_login_rate_limit_enforced(self):
+        client = APIClient()
+        statuses = [
+            client.post(
+                "/api/auth/login/",
+                {"email": "nobody@example.test", "password": "wrong-password"},
+                format="json",
+            ).status_code
+            for _ in range(11)
+        ]
+        self.assertEqual(statuses[:10], [401] * 10)
+        self.assertEqual(statuses[10], 429)
+
+    def test_hold_rate_limit_enforced(self):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        statuses = [client.get("/api/holds/").status_code for _ in range(31)]
+        self.assertEqual(statuses[:30], [200] * 30)
+        self.assertEqual(statuses[30], 429)

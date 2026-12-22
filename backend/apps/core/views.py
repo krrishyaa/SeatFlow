@@ -5,7 +5,7 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import SimpleRateThrottle
 
 from .models import Booking, Event, EventSeat, Hold, SeatClaim
 from .services import ReservationError, cancel_booking, confirm_booking, create_hold, release_hold
@@ -13,12 +13,19 @@ from .services import ReservationError, cancel_booking, confirm_booking, create_
 User = get_user_model()
 
 
-class AuthRateThrottle(ScopedRateThrottle):
+class AuthRateThrottle(SimpleRateThrottle):
     scope = "auth"
 
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
 
-class HoldRateThrottle(ScopedRateThrottle):
+
+class HoldRateThrottle(SimpleRateThrottle):
     scope = "holds"
+
+    def get_cache_key(self, request, view):
+        ident = request.user.pk if request.user and request.user.is_authenticated else self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
 
 
 @ensure_csrf_cookie
