@@ -35,7 +35,7 @@ type Booking = {
   event: EventItem
 }
 type MapData = { event: EventItem; zones: Zone[] }
-type HoldState = { id: number; token: string; expiry: number; labels: string[] }
+type HoldState = { id: number; token: string; expiry: number; labels: string[]; idempotencyKey: string }
 type PendingHold = { id: number; expires_at: string; seats: string[]; event: EventItem }
 
 class ApiError extends Error {
@@ -62,22 +62,32 @@ async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
       throw new ApiError('Cannot reach the SeatFlow API. Check that the backend is running and try again.', 0)
     }
   }
-  if (method !== 'GET' && method !== 'HEAD') {
+  const ensureCsrf = async () => {
     const csrfResponse = await request(`${API}/csrf/`, { credentials: 'include' })
     if ([500, 502, 503, 504].includes(csrfResponse.status)) {
       throw new ApiError('Cannot reach the SeatFlow API. Check that the backend is running and try again.', csrfResponse.status)
     }
     if (!csrfResponse.ok) throw new ApiError('Could not initialize the reservation request. Please try again.', csrfResponse.status)
   }
-  const response = await request(`${API}${path}`, {
-    credentials: 'include',
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(method !== 'GET' ? { 'X-CSRFToken': decodeURIComponent(cookie('csrftoken')) } : {}),
-      ...options.headers,
-    },
-  })
+  const isWrite = method !== 'GET' && method !== 'HEAD'
+  if (isWrite && !cookie('csrftoken')) {
+    await ensureCsrf()
+  }
+  const send = () =>
+    request(`${API}${path}`, {
+      credentials: 'include',
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(method !== 'GET' ? { 'X-CSRFToken': decodeURIComponent(cookie('csrftoken')) } : {}),
+        ...options.headers,
+      },
+    })
+  let response = await send()
+  if (isWrite && response.status === 403) {
+    await ensureCsrf()
+    response = await send()
+  }
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
     throw new ApiError(data.detail ?? `Request failed (${response.status})`, response.status, data.code)
@@ -86,14 +96,14 @@ async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>
 }
 
-const dateLabel = (date: string) =>
+const dateLabel = (date: string, timeZone = 'Asia/Kolkata') =>
   new Intl.DateTimeFormat('en-IN', {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
-    timeZone: 'Asia/Kolkata',
+    timeZone,
   }).format(new Date(date))
 
 function seatStateGlyph(status: string, isSelected: boolean) {
@@ -142,29 +152,6 @@ function App() {
     setZoneId(current => (result.zones.some(z => z.id === current) ? current : result.zones[0]?.id ?? null))
   }, [])
 
-  const refreshBookings = useCallback(async () => {
-    if (!user) return
-    setBookingsLoading(true)
-    setBookingsError('')
-    try {
-      setBookings(await api<Booking[]>('/bookings/'))
-    } catch (error) {
-      setBookingsError((error as Error).message)
-    } finally {
-      setBookingsLoading(false)
-    }
-  }, [user])
-
-  const refreshHolds = useCallback(async () => {
-    if (!user) return
-    setHoldsError('')
-    try {
-      setPendingHolds(await api<PendingHold[]>('/holds/'))
-    } catch (error) {
-      setHoldsError((error as Error).message)
-    }
-  }, [user])
-
   useEffect(() => {
     Promise.all([
       api<EventItem[]>('/events/')
@@ -182,23 +169,71 @@ function App() {
   useEffect(() => {
     if (!active) return
     const id = active.id
-    setMapLoading(true)
-    setMapError('')
-    refreshMap(id)
-      .catch(error => setMapError((error as Error).message))
-      .finally(() => setMapLoading(false))
+    let cancelled = false
+    api<MapData>(`/events/${id}/seats/`)
+      .then(result => {
+        if (cancelled) return
+        setMap(result)
+        setMapError('')
+        setZoneId(current => (result.zones.some(z => z.id === current) ? current : result.zones[0]?.id ?? null))
+      })
+      .catch(error => {
+        if (!cancelled) setMapError((error as Error).message)
+      })
+      .finally(() => {
+        if (!cancelled) setMapLoading(false)
+      })
     const timer = setInterval(() => {
       refreshMap(id).catch(() => {})
     }, 5000)
-    return () => clearInterval(timer)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
   }, [active, refreshMap])
 
   useEffect(() => {
-    if (view === 'bookings' && user) {
-      void refreshBookings()
-      void refreshHolds()
+    if (view !== 'bookings' || !user) return
+    let cancelled = false
+    api<Booking[]>('/bookings/')
+      .then(data => {
+        if (!cancelled) {
+          setBookings(data)
+          setBookingsError('')
+        }
+      })
+      .catch(error => {
+        if (!cancelled) setBookingsError((error as Error).message)
+      })
+      .finally(() => {
+        if (!cancelled) setBookingsLoading(false)
+      })
+    api<PendingHold[]>('/holds/')
+      .then(data => {
+        if (!cancelled) {
+          setPendingHolds(data)
+          setHoldsError('')
+        }
+      })
+      .catch(error => {
+        if (!cancelled) setHoldsError((error as Error).message)
+      })
+    return () => {
+      cancelled = true
     }
-  }, [view, user, refreshBookings, refreshHolds])
+  }, [view, user])
+
+  useEffect(() => {
+    if (!auth) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setAuth(null)
+        setOpenBookingsAfterLogin(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [auth])
 
   useEffect(() => {
     if (view !== 'bookings' || !pendingHolds.length) return
@@ -228,6 +263,7 @@ function App() {
   const openEvent = (event: EventItem) => {
     setActive(event)
     setMap(null)
+    setMapLoading(true)
     setMapError('')
     setSelected([])
     setHold(null)
@@ -264,7 +300,13 @@ function App() {
         map?.zones.flatMap(z => z.seats).filter(s => selected.includes(s.id)).map(s => s.label) ?? []
       const expiry = new Date(result.expires_at).getTime()
       setRemaining(Math.max(0, Math.ceil((expiry - Date.now()) / 1000)))
-      setHold({ id: result.hold_id, token: result.hold_token, expiry, labels })
+      setHold({
+        id: result.hold_id,
+        token: result.hold_token,
+        expiry,
+        labels,
+        idempotencyKey: crypto.randomUUID(),
+      })
       setMessage('Seats held for you. Confirm before the timer ends.')
       await refreshMap(active.id).catch(() => {})
     } catch (error) {
@@ -304,7 +346,7 @@ function App() {
     try {
       const result = await api<Booking>(`/holds/${hold.id}/confirm/`, {
         method: 'POST',
-        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        headers: { 'Idempotency-Key': hold.idempotencyKey },
         body: JSON.stringify({ hold_token: hold.token }),
       })
       setBooking(result)
@@ -322,8 +364,10 @@ function App() {
       } else {
         setMessage(err.message)
       }
-      setHold(null)
-      setSelected([])
+      if ([404, 409, 410].includes(err.status)) {
+        setHold(null)
+        setSelected([])
+      }
       if (active) await refreshMap(active.id).catch(() => {})
     } finally {
       setConfirmBusy(false)
@@ -358,7 +402,12 @@ function App() {
       setMessage('Your held seats were released.')
     } catch (error) {
       setMessage((error as Error).message)
-      void refreshHolds()
+      api<PendingHold[]>('/holds/')
+        .then(data => {
+          setPendingHolds(data)
+          setHoldsError('')
+        })
+        .catch(refreshError => setHoldsError((refreshError as Error).message))
     } finally {
       setReleasingId(null)
     }
@@ -375,6 +424,7 @@ function App() {
       setAuth(null)
       if (openBookingsAfterLogin) {
         setActive(null)
+        setBookingsLoading(true)
         setView('bookings')
         setOpenBookingsAfterLogin(false)
       }
@@ -413,7 +463,8 @@ function App() {
         <a
           className="brand"
           href="#home"
-          onClick={() => {
+          onClick={e => {
+            e.preventDefault()
             setActive(null)
             setView('discover')
           }}
@@ -439,6 +490,7 @@ function App() {
               }
               else {
                 setActive(null)
+                setBookingsLoading(true)
                 setView('bookings')
               }
             }}
@@ -545,7 +597,7 @@ function App() {
                     </div>
                     <div className="event-info">
                       <div className="event-meta">
-                        <span>{dateLabel(event.start_time)}</span>
+                        <span>{dateLabel(event.start_time, event.venue.timezone)}</span>
                         <span>BOOKING OPEN</span>
                       </div>
                       <h3>{event.title}</h3>
@@ -580,7 +632,7 @@ function App() {
               <span className="eyebrow">{active.venue.name.toUpperCase()}</span>
               <h1>{active.title}</h1>
               <p>
-                {dateLabel(active.start_time)} <span>·</span> {active.venue.address}
+                {dateLabel(active.start_time, active.venue.timezone)} <span>·</span> {active.venue.address}
               </p>
             </div>
             <span className="availability-pill">
@@ -615,6 +667,7 @@ function App() {
                 onClick={() => {
                   setBooking(null)
                   setActive(null)
+                  setBookingsLoading(true)
                   setView('bookings')
                 }}
               >
@@ -696,6 +749,7 @@ function App() {
                                 return (
                                   <button
                                     key={seat.id}
+                                    style={{ gridRow: seat.grid_row, gridColumn: seat.grid_column }}
                                     title={`${seat.label} · ${seat.status}`}
                                     aria-label={`${seat.label}, ${seat.status.toLowerCase()}${isSelected ? ', selected' : ''}`}
                                     aria-pressed={isSelected}
@@ -815,7 +869,7 @@ function App() {
                   <div>
                     <h3>{item.event.title}</h3>
                     <p>
-                      {item.event.venue.name} · {dateLabel(item.event.start_time)}
+                      {item.event.venue.name} · {dateLabel(item.event.start_time, item.event.venue.timezone)}
                     </p>
                   </div>
                   <div>
@@ -856,7 +910,7 @@ function App() {
                     <div className="booking-check">◷</div>
                     <div>
                       <h3>{item.event.title}</h3>
-                      <p>Hold expires {dateLabel(item.expires_at)}</p>
+                      <p>Hold expires {dateLabel(item.expires_at, item.event.venue.timezone)}</p>
                     </div>
                     <div><span>SEATS</span><b>{item.seats.join(', ')}</b></div>
                     <div className="booking-actions">
@@ -890,15 +944,21 @@ function App() {
           setAuth(null)
           setOpenBookingsAfterLogin(false)
         }}>
-          <section className="auth-modal" onClick={e => e.stopPropagation()}>
-            <button className="modal-close" onClick={() => {
+          <section
+            className="auth-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auth-modal-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <button className="modal-close" aria-label="Close dialog" onClick={() => {
               setAuth(null)
               setOpenBookingsAfterLogin(false)
             }}>
               ×
             </button>
             <span className="eyebrow">SEATFLOW ACCOUNT</span>
-            <h2>{auth === 'login' ? 'Welcome back.' : 'Make it a night.'}</h2>
+            <h2 id="auth-modal-title">{auth === 'login' ? 'Welcome back.' : 'Make it a night.'}</h2>
             <p>
               {auth === 'login'
                 ? 'Sign in to hold seats and keep your bookings together.'
@@ -930,7 +990,7 @@ function App() {
                 Password
                 <input
                   required
-                  minLength={8}
+                  minLength={auth === 'register' ? 8 : undefined}
                   type="password"
                   value={authForm.password}
                   onChange={e => setAuthForm({ ...authForm, password: e.target.value })}

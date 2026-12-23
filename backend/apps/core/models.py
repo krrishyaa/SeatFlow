@@ -1,5 +1,6 @@
 import uuid
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import F, Q
 
@@ -91,6 +92,7 @@ class EventSeat(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["event", "seat"], name="unique_seat_inventory_per_event"),
+            models.CheckConstraint(condition=Q(price__gte=0), name="event_seat_price_non_negative"),
         ]
 
     def __str__(self):
@@ -139,6 +141,10 @@ class SeatClaim(models.Model):
         indexes = [
             models.Index(fields=["hold", "released_at"]),
         ]
+
+    def clean(self):
+        if self.event_seat_id and self.hold_id and self.event_seat.event_id != self.hold.event_id:
+            raise ValidationError("SeatClaim event_seat must belong to the same event as hold.")
 
     def __str__(self):
         state = "live" if self.released_at is None else "released"

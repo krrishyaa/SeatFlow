@@ -160,3 +160,87 @@ class PostgreSQLHoldConcurrencyTests(TransactionTestCase):
 
         self.assertEqual(len(set(booking_ids)), 1)
         self.assertEqual(Booking.objects.count(), 1)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_overlapping_3seat_reverse_and_partial_overlap_repeated(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locks are required")
+
+        user_a = User.objects.create_user(username="ov-a@example.test", email="ov-a@example.test", password="pw-password-123")
+        user_b = User.objects.create_user(username="ov-b@example.test", email="ov-b@example.test", password="pw-password-123")
+        event, seats, _ = self._setup_event(seat_count=3)
+
+        cases = [
+            ([seats[0].pk, seats[1].pk, seats[2].pk], [seats[2].pk, seats[1].pk, seats[0].pk], 3),
+            ([seats[0].pk, seats[1].pk], [seats[2].pk, seats[1].pk], 2),
+        ]
+        for round_idx in range(5):
+            order_a, order_b, expected_claims = cases[round_idx % len(cases)]
+            Hold.objects.all().delete()
+            barrier = Barrier(2)
+
+            def attempt(args):
+                user_id, seat_order = args
+                close_old_connections()
+                try:
+                    user = User.objects.get(pk=user_id)
+                    barrier.wait(timeout=10)
+                    try:
+                        create_hold(user=user, event_id=event.pk, seat_ids=seat_order)
+                        return "held"
+                    except ReservationError:
+                        return "conflict"
+                finally:
+                    connection.close()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(attempt, [(user_a.pk, order_a), (user_b.pk, order_b)]))
+
+            self.assertCountEqual(outcomes, ["held", "conflict"])
+            live_claims = list(SeatClaim.objects.filter(released_at__isnull=True))
+            self.assertEqual(len(live_claims), expected_claims)
+            self.assertEqual(len({c.hold_id for c in live_claims}), 1)
+            self.assertEqual(Hold.objects.count(), 1)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_holds_by_same_user_enforce_six_seat_cap(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL advisory locks are required")
+
+        user = User.objects.create_user(username="cap@example.test", email="cap@example.test", password="pw-password-123")
+        event, seats, _ = self._setup_event(seat_count=8)
+        create_hold(user=user, event_id=event.pk, seat_ids=[s.pk for s in seats[:4]])
+        barrier = Barrier(2)
+
+        def attempt(seat_ids):
+            close_old_connections()
+            try:
+                u = User.objects.get(pk=user.pk)
+                barrier.wait(timeout=10)
+                try:
+                    create_hold(user=u, event_id=event.pk, seat_ids=seat_ids)
+                    return "held"
+                except ReservationError as exc:
+                    return f"err:{exc.status_code}:{exc.code}"
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(
+                pool.map(
+                    attempt,
+                    [
+                        [seats[4].pk, seats[5].pk],
+                        [seats[6].pk, seats[7].pk],
+                    ],
+                )
+            )
+
+        self.assertCountEqual(outcomes, ["held", "err:400:too_many_seats"])
+        active_claims = SeatClaim.objects.filter(
+            hold__user=user,
+            hold__event=event,
+            hold__status=Hold.Status.ACTIVE,
+            released_at__isnull=True,
+        ).count()
+        self.assertEqual(active_claims, 6)

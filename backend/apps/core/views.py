@@ -1,24 +1,45 @@
 from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import IntegrityError
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.views import APIView
 
+from .auth import CookieSessionAuthentication
 from .models import Booking, Event, EventSeat, Hold, SeatClaim
 from .services import ReservationError, cancel_booking, confirm_booking, create_hold, release_hold
 
 User = get_user_model()
 
 
-class AuthRateThrottle(ScopedRateThrottle):
+class AuthRateThrottle(SimpleRateThrottle):
     scope = "auth"
 
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
 
-class HoldRateThrottle(ScopedRateThrottle):
+
+class HoldRateThrottle(SimpleRateThrottle):
     scope = "holds"
+
+    def get_cache_key(self, request, view):
+        ident = request.user.pk if request.user and request.user.is_authenticated else self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
+class HoldReadRateThrottle(HoldRateThrottle):
+    scope = "holds_read"
+
+
+def _json_dict(request):
+    return request.data if isinstance(request.data, dict) else None
 
 
 @ensure_csrf_cookie
@@ -36,17 +57,39 @@ def health(request):
 @permission_classes([AllowAny])
 @throttle_classes([AuthRateThrottle])
 def register(request):
-    email = str(request.data.get("email", "")).strip().lower()
-    password = str(request.data.get("password", ""))
-    name = str(request.data.get("name", "")).strip()
-    if not email or "@" not in email or len(password) < 8 or not name:
+    CookieSessionAuthentication().enforce_csrf(request)
+    data = _json_dict(request)
+    if data is None:
+        return Response({"detail": "Request body must be a JSON object."}, status=400)
+    raw_email = data.get("email", "")
+    raw_password = data.get("password", "")
+    raw_name = data.get("name", "")
+    if not all(isinstance(v, str) for v in (raw_email, raw_password, raw_name)):
+        return Response({"detail": "Name, email, and password must be strings."}, status=400)
+    email = raw_email.strip().lower()
+    password = raw_password
+    name = raw_name.strip()
+    if not email or len(email) > 150 or not name:
         return Response(
-            {"detail": "Name, valid email, and password of at least 8 characters are required."},
+            {"detail": "Name, valid email (max 150 characters), and password are required."},
             status=400,
         )
+    try:
+        validate_email(email)
+    except ValidationError:
+        return Response({"detail": "Enter a valid email address."}, status=400)
+    if len(password) < 8 or len(password) > 128:
+        return Response({"detail": "Password must be between 8 and 128 characters."}, status=400)
+    try:
+        validate_password(password, user=User(username=email, email=email, first_name=name[:150]))
+    except ValidationError as exc:
+        return Response({"detail": " ".join(exc.messages)}, status=400)
     if User.objects.filter(username=email).exists():
         return Response({"detail": "An account with this email already exists."}, status=409)
-    user = User.objects.create_user(username=email, email=email, password=password, first_name=name[:150])
+    try:
+        user = User.objects.create_user(username=email, email=email, password=password, first_name=name[:150])
+    except IntegrityError:
+        return Response({"detail": "An account with this email already exists."}, status=409)
     login(request, user)
     return Response({"id": user.pk, "email": user.email, "name": user.first_name}, status=201)
 
@@ -55,8 +98,16 @@ def register(request):
 @permission_classes([AllowAny])
 @throttle_classes([AuthRateThrottle])
 def auth_login(request):
-    email = str(request.data.get("email", "")).strip().lower()
-    user = authenticate(request, username=email, password=request.data.get("password", ""))
+    CookieSessionAuthentication().enforce_csrf(request)
+    data = _json_dict(request)
+    if data is None:
+        return Response({"detail": "Request body must be a JSON object."}, status=400)
+    raw_email = data.get("email", "")
+    raw_password = data.get("password", "")
+    if not isinstance(raw_email, str) or not isinstance(raw_password, str):
+        return Response({"detail": "Email and password must be strings."}, status=400)
+    email = raw_email.strip().lower()
+    user = authenticate(request, username=email, password=raw_password)
     if not user:
         return Response({"detail": "Email or password is incorrect."}, status=401)
     login(request, user)
@@ -142,9 +193,13 @@ def seat_map(request, event_id):
     zones = []
     for zone in event.venue.zones.prefetch_related("seats").all():
         seats = []
-        for seat in zone.seats.filter(is_active=True):
+        for seat in zone.seats.all():
+            if not seat.is_active:
+                continue
             es = inventory_by_seat.get(seat.id)
-            state = "AVAILABLE" if es is None else claim_status_by_event_seat.get(es.id, "AVAILABLE")
+            if es is None:
+                continue
+            state = claim_status_by_event_seat.get(es.id, "AVAILABLE")
             seats.append(
                 {
                     "id": seat.id,
@@ -154,7 +209,7 @@ def seat_map(request, event_id):
                     "grid_row": seat.grid_row,
                     "grid_column": seat.grid_column,
                     "type": seat.seat_type,
-                    "price": str(es.price) if es else "0.00",
+                    "price": str(es.price),
                     "status": state,
                 }
             )
@@ -171,11 +226,13 @@ def service_response(fn):
         return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
 
 
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
-@throttle_classes([HoldRateThrottle])
-def hold(request):
-    if request.method == "GET":
+class HoldView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_throttles(self):
+        return [HoldReadRateThrottle() if self.request.method == "GET" else HoldRateThrottle()]
+
+    def get(self, request):
         holds = (
             Hold.objects.filter(user=request.user, status=Hold.Status.ACTIVE, expires_at__gt=timezone.now())
             .select_related("event__venue")
@@ -193,30 +250,45 @@ def hold(request):
             for item in holds
         ])
 
-    def run():
-        result = create_hold(
-            user=request.user,
-            event_id=request.data.get("event_id"),
-            seat_ids=request.data.get("seat_ids", []),
-        )
-        return Response(result, status=201)
+    def post(self, request):
+        def run():
+            data = _json_dict(request)
+            if data is None:
+                return Response({"detail": "Request body must be a JSON object."}, status=400)
+            result = create_hold(
+                user=request.user,
+                event_id=data.get("event_id"),
+                seat_ids=data.get("seat_ids", []),
+            )
+            return Response(result, status=201)
 
-    return service_response(run)
+        return service_response(run)
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def confirm(request, hold_id):
     def run():
-        token = str(request.data.get("hold_token", ""))
-        key = request.headers.get("Idempotency-Key") or request.data.get("idempotency_key", "")
-        if not token:
+        data = _json_dict(request)
+        if data is None:
+            return Response({"detail": "Request body must be a JSON object."}, status=400)
+        token = data.get("hold_token", "")
+        if not isinstance(token, str) or not token:
             return Response({"detail": "hold_token is required."}, status=400)
+        header_key = request.headers.get("Idempotency-Key")
+        body_key = data.get("idempotency_key", "")
+        if header_key is not None:
+            key = header_key
+        elif isinstance(body_key, str):
+            key = body_key
+        else:
+            return Response({"detail": "Idempotency-Key must be a string."}, status=400)
         booking, created = confirm_booking(
             user=request.user,
             hold_id=hold_id,
             token=token,
-            idempotency_key=str(key),
+            idempotency_key=key,
         )
         return Response(booking_data(booking), status=201 if created else 200)
 
@@ -225,6 +297,7 @@ def confirm(request, hold_id):
 
 @api_view(["DELETE"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def release(request, hold_id):
     def run():
         released = release_hold(user=request.user, hold_id=hold_id)
@@ -243,7 +316,7 @@ def booking_data(booking):
         "event": event_data(booking.event),
         "seats": [
             x.event_seat.seat.display_label
-            for x in booking.booking_seats.select_related("event_seat__seat").all()
+            for x in booking.booking_seats.all()
         ],
     }
 
@@ -262,6 +335,7 @@ def my_bookings(request):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+@throttle_classes([HoldRateThrottle])
 def cancel_user_booking(request, booking_id):
     def run():
         booking, _ = cancel_booking(user=request.user, booking_id=booking_id)

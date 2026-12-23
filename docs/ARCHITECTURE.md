@@ -16,13 +16,13 @@ flowchart LR
 ## Backend boundaries
 
 - `config/`: settings, URL routing, and WSGI entry point.
-- `apps/core/models.py`: venue, zones, seats, events, per-event inventory, bookings, and booking-seat allocation.
-- `apps/core/services.py`: hold, release, and confirmation transactions. Raw hold tokens are returned once and only SHA-256 digests are stored.
-- `apps/core/views.py`: API input checks, session auth, and response serialization.
-- `apps/core/management/commands/seed_demo.py`: safe, repeatable sample data creation.
+- `apps/core/models.py`: venue, zones, seats, events, per-event inventory (`EventSeat`), `Hold`, `SeatClaim`, `Booking`, and `BookingSeat`.
+- `apps/core/services.py`: hold, release, confirm, and cancel transactions. Raw hold tokens are returned once and only SHA-256 digests are stored.
+- `apps/core/views.py`: strict JSON input validation, session auth with CSRF enforcement on login/register, rate limiting, and response serialization.
+- `apps/core/management/commands/seed_demo.py`: safe, repeatable sample data creation (demo user seeded only when `DEBUG=true` or explicitly opted in).
 
 ## Reservation flow
 
-Hold and confirm operations lock `EventSeat` rows in `(event_id, seat_id)` order inside transactions. A request is all-or-nothing. Expired holds are reclaimed during a new hold and reported available by the seat-map endpoint. Confirm creates one booking, allocates every seat, and changes all inventory rows to `BOOKED` in one transaction. The unique event-seat allocation and per-user idempotency key are enforced in the database.
+Transactions use one global lock order: per-`(user, event)` PostgreSQL advisory lock in `create_hold`, then `EventSeat` rows sorted by ascending `id`, then `Hold` rows sorted by ascending `id`, then `Booking`. Requests are all-or-nothing. Reclaiming an expired hold (or any stuck claim on an already-`expired` hold) locks all sibling seats in ascending `id` order before releasing every unreleased claim of that hold. Confirm checks expiry using server time taken after locks, creates one `Booking` (unique per `Hold` and per `(user, idempotency_key)`), leaves `SeatClaim`s unreleased, and marks the hold `confirmed`. Cancelling a booking is only allowed before `event.start_time`.
 
-The PostgreSQL row-lock path is the authoritative concurrency path. SQLite's `select_for_update()` is a no-op and must not be used to claim the concurrency behavior is verified.
+The PostgreSQL row-lock and advisory-lock path is the authoritative concurrency path. SQLite's `select_for_update()` is a no-op and must not be used to claim concurrency behavior is verified.

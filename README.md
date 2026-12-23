@@ -71,7 +71,7 @@ DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/SeatFlow
 DJANGO_SECRET_KEY=replace-with-a-long-random-secret
 DJANGO_DEBUG=true
 DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1
-CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+CORS_ALLOWED_ORIGINS=http://localhost:5174,http://127.0.0.1:5174
 SEAT_HOLD_SECONDS=300
 MAX_SEATS_PER_HOLD=6
 ```
@@ -110,19 +110,24 @@ DevSphere uses frontend port 5173 and backend port 8000. SeatFlow uses frontend 
 
 ## Verified Test Results
 
-Run against local PostgreSQL 18 (`SeatFlow` database, Python 3.14.11, Django 6.1.4):
+Run against local PostgreSQL 18 (throwaway `test_SeatFlow` and `seatflow_e2e_tmp` databases, Python 3.14, Django 6.1.4):
 
-- **Backend (`python manage.py test apps.core -v 2`)**: **14 passed, 0 failed, 0 skipped** (27.421s)
-  - 100 concurrent users requesting 1 seat (20-worker pool): `held=1, conflicts=99, live_claims=1, elapsed=2.820s`
-  - Overlapping multi-seat requests in reverse order: no deadlock, no partial hold (`2` live claims belonging to `1` hold)
-  - 5 concurrent identical confirmations: `1` booking created
-  - Direct DB partial unique constraint `one_live_claim_per_seat`: rejects second live claim with `IntegrityError`
-  - Expired hold reclaim, wrong token / post-expiry confirm (`410`), cross-user confirm/release (`404`), max 6 seats (`400`), unauthenticated endpoints (`401`), seat map holder privacy
-- **Frontend (`npm test`)**: **4 passed, 0 failed** (Vitest)
-  - Upcoming event discovery
-  - Seat map loading, zone switching, and auth prompt
+- **Backend (`python manage.py test apps.core -v 2`)**: **39 passed, 0 failed, 0 skipped** (71.018s)
+  - 100 users requesting 1 seat (`max_workers=20` waves to stay under PostgreSQL default `max_connections=100`): `held=1, conflicts=99, live_claims=1, elapsed=2.826s`
+  - Overlapping multi-seat requests in reverse order & repeated 3-seat partial overlap: no deadlock, no partial hold
+  - Concurrent holds by the same user on disjoint seats: advisory lock enforces the 6-seat active hold cap per user per event
+  - Partial expiry releases all sibling claims and reclaims pre-existing stuck `expired` hold claims
+  - 5 concurrent identical confirmations: `1` booking created; cross-hold `Idempotency-Key` reuse returns `409`
+  - Direct DB constraints: `one_live_claim_per_seat` and `event_seat_price_non_negative`
+  - Rate limits (`429` on auth/holds/confirm even with rotated `X-Forwarded-For`), CSRF on anonymous login/register (`403`), registration validation, strict JSON type checks, production settings checks, `cancel_booking` `409` after event start, N+1 query assertions, seat map inventory & holder privacy
+- **Frontend (`npm test`)**: **9 passed, 0 failed** (Vitest); `oxlint`: **0 errors, 0 warnings**; `npm run build`: **passed**
+  - Upcoming event discovery, seat map loading & zone switching, auth gate
   - `409` conflict message and automatic seat map refresh
-  - Full sign-in → hold countdown from `expires_at` → confirm button disabled while submitting → booking receipt → booking history
+  - Hold countdown tick (`00:05` → `00:03` → cleared + map refresh) and confirm button disabled while submitting
+  - Transient `503` confirm error keeps hold and reuses `Idempotency-Key`
+  - Grid coordinate positioning, dialog ARIA + Escape close, and CSRF cookie reuse
+- **End-to-end (`node e2e/booking.mjs`)**: **PASS** (headless Chromium against live Django + PostgreSQL + Vite preview: discover → select `A1` → register → hold + countdown → confirm → `My bookings` persisted across full reload)
+- **Security scans**: `semgrep` (`229` rules, `25` files: `0` findings), `gitleaks` (`23` commits: `0` leaks with `.gitleaksignore` for the `idempotency_key=""` false positive), `pip-audit` (`0` vulnerabilities), `npm audit` (`0` vulnerabilities)
 
 ## CI
 
@@ -130,6 +135,6 @@ Run against local PostgreSQL 18 (`SeatFlow` database, Python 3.14.11, Django 6.1
 
 ## Deployment Notes
 
-- **API + PostgreSQL**: Deploy `backend/` on Render (or equivalent) with `DJANGO_DEBUG=false`, a strong `DJANGO_SECRET_KEY`, explicit `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS`, and managed PostgreSQL (`DATABASE_URL`). Run `python manage.py migrate` and `python manage.py seed_demo` during deploy.
+- **API + PostgreSQL**: Deploy `backend/` on Render (or equivalent) with `DJANGO_DEBUG=false`, a strong `DJANGO_SECRET_KEY`, explicit `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS`, and managed PostgreSQL (`DATABASE_URL`). Run `python manage.py migrate` during deploy. `seed_demo` skips creating the demo user when `DJANGO_DEBUG=false` unless you explicitly set `SEED_DEMO_USER=true` and `DEMO_USER_PASSWORD`.
 - **Frontend**: Deploy `frontend/` on Vercel with `VITE_API_URL` pointing to the deployed API URL.
 - When `DJANGO_DEBUG=false`, session and CSRF cookies automatically enable `Secure`, `HttpOnly`, and `SameSite=Lax`.
