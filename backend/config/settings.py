@@ -38,6 +38,14 @@ if not DEBUG and (
     )
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
+for _vercel_host in (
+    os.getenv("VERCEL_URL", ""),
+    os.getenv("VERCEL_BRANCH_URL", ""),
+    os.getenv("VERCEL_PROJECT_PRODUCTION_URL", ""),
+):
+    _host = _vercel_host.strip()
+    if _host and _host not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(_host)
 if not DEBUG and "*" in ALLOWED_HOSTS:
     raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS cannot contain '*' when DEBUG is false.")
 

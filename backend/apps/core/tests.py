@@ -642,6 +642,39 @@ class ProductionSettingsTests(TestCase):
         self.assertNotEqual(wildcard_host.returncode, 0)
         self.assertIn("ImproperlyConfigured", wildcard_host.stderr)
 
+    def test_production_includes_vercel_deployment_hosts(self):
+        backend_dir = Path(__file__).resolve().parents[2]
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DJANGO_DEBUG", "DJANGO_SECRET_KEY", "DJANGO_ALLOWED_HOSTS", "VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL")
+        }
+        env.update(
+            {
+                "DATABASE_URL": "sqlite:///:memory:",
+                "DJANGO_SETTINGS_MODULE": "config.settings",
+                "DJANGO_DEBUG": "false",
+                "DJANGO_SECRET_KEY": "test-only-random-secret-key-0123456789abcdefghijklmnopqr",
+                "DJANGO_ALLOWED_HOSTS": "seatflow-api.vercel.app",
+                "VERCEL_URL": "seatflow-abc123.vercel.app",
+                "VERCEL_BRANCH_URL": "seatflow-git-main.vercel.app",
+                "VERCEL_PROJECT_PRODUCTION_URL": "seatflow-api.vercel.app",
+            }
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", "import django; django.setup(); from django.conf import settings; print(','.join(settings.ALLOWED_HOSTS))"],
+            cwd=backend_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
+        hosts = result.stdout.strip().split(",")
+        self.assertEqual(
+            hosts,
+            ["seatflow-api.vercel.app", "seatflow-abc123.vercel.app", "seatflow-git-main.vercel.app"],
+        )
+
     def test_production_deploy_check_passes_with_strong_settings(self):
         result = self._run_settings_check(
             {

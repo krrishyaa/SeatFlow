@@ -477,4 +477,61 @@ describe('SeatFlow', () => {
     expect(await screen.findByText('Test User')).toBeInTheDocument()
     expect(csrfCalls).toBe(0)
   })
+
+  it('waits for session restoration before opening sign-in on immediate My bookings click', async () => {
+    let resolveMe!: (value: Response) => void
+    const mePromise = new Promise<Response>(resolve => {
+      resolveMe = resolve
+    })
+    const bookingResponse = {
+      id: 'bk-race-1',
+      reference: 'RACE123456',
+      status: 'CONFIRMED',
+      created_at: '2026-12-22T12:00:00Z',
+      seats: ['A1'],
+      event,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/auth/me/')) return mePromise
+        if (url.pathname.endsWith('/events/')) return json([event])
+        if (url.pathname.endsWith('/bookings/')) return json([bookingResponse])
+        if (url.pathname.endsWith('/holds/')) return json([])
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: /My bookings/i }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    resolveMe(json({ id: 1, email: 'user@example.test', name: 'Test User' }))
+    expect(await screen.findByText('RACE123456')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('opens sign-in after session restoration fails for an immediate My bookings click', async () => {
+    let resolveMe!: (value: Response) => void
+    const mePromise = new Promise<Response>(resolve => {
+      resolveMe = resolve
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/auth/me/')) return mePromise
+        if (url.pathname.endsWith('/events/')) return json([event])
+        return json({ detail: 'Not found' }, 404)
+      })
+    )
+
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: /My bookings/i }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    resolveMe(json({ detail: 'Unauthorized' }, 401))
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+  })
 })

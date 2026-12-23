@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const API = (import.meta.env.VITE_API_URL || `${window.location.origin}/api`).replace(/\/$/, '')
@@ -141,6 +141,8 @@ function App() {
   const [cancellingId, setCancellingId] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [loading, setLoading] = useState(true)
+  const [authChecking, setAuthChecking] = useState(true)
+  const pendingBookingsOnAuthRef = useRef(false)
   const [view, setView] = useState<'discover' | 'bookings'>('discover')
 
   const zone = map?.zones.find(item => item.id === zoneId) ?? map?.zones[0]
@@ -153,17 +155,46 @@ function App() {
   }, [])
 
   useEffect(() => {
+    let cancelled = false
     Promise.all([
       api<EventItem[]>('/events/')
         .then(data => {
+          if (cancelled) return
           setEvents(data)
           setEventsError('')
         })
-        .catch(error => setEventsError((error as Error).message)),
+        .catch(error => {
+          if (!cancelled) setEventsError((error as Error).message)
+        }),
       api<User>('/auth/me/')
-        .then(setUser)
-        .catch(() => setUser(null)),
-    ]).finally(() => setLoading(false))
+        .then(restoredUser => {
+          if (cancelled) return
+          setUser(restoredUser)
+          if (pendingBookingsOnAuthRef.current) {
+            pendingBookingsOnAuthRef.current = false
+            setActive(null)
+            setBookingsLoading(true)
+            setView('bookings')
+          }
+        })
+        .catch(() => {
+          if (cancelled) return
+          setUser(null)
+          if (pendingBookingsOnAuthRef.current) {
+            pendingBookingsOnAuthRef.current = false
+            setOpenBookingsAfterLogin(true)
+            setAuth('login')
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setAuthChecking(false)
+        }),
+    ]).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   useEffect(() => {
@@ -465,6 +496,7 @@ function App() {
           href="#home"
           onClick={e => {
             e.preventDefault()
+            pendingBookingsOnAuthRef.current = false
             setActive(null)
             setView('discover')
           }}
@@ -475,6 +507,7 @@ function App() {
           <button
             className={!active && view === 'discover' ? 'nav-active' : ''}
             onClick={() => {
+              pendingBookingsOnAuthRef.current = false
               setActive(null)
               setView('discover')
             }}
@@ -484,11 +517,12 @@ function App() {
           <button
             className={view === 'bookings' ? 'nav-active' : ''}
             onClick={() => {
-              if (!user) {
+              if (authChecking) {
+                pendingBookingsOnAuthRef.current = true
+              } else if (!user) {
                 setOpenBookingsAfterLogin(true)
                 setAuth('login')
-              }
-              else {
+              } else {
                 setActive(null)
                 setBookingsLoading(true)
                 setView('bookings')
@@ -508,6 +542,7 @@ function App() {
             </>
           ) : (
             <button className="sign-in" onClick={() => {
+              pendingBookingsOnAuthRef.current = false
               setOpenBookingsAfterLogin(false)
               setAuth('login')
             }}>
