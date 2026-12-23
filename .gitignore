@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *.sqlite3
 .env
+.env*.local
 node_modules/
 dist/
 coverage/
