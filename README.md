@@ -1,5 +1,9 @@
 # SeatFlow
 
+**Concurrent Venue & Seat Reservation Engine**
+
+[Live demo](https://seatflow-beryl.vercel.app)
+
 SeatFlow is a Django REST, PostgreSQL, and React/TypeScript application for event seat discovery, timed seat holds, and atomic booking confirmation.
 
 ## Architecture
